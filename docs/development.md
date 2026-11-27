@@ -38,7 +38,7 @@ Dependencies: `clap` (command line) and `roxmltree` (MusicXML import). Lints: `u
 
 ## Skills
 
-Copy `skill/pno` to `~/.claude/skills/pno` and `skill/audio-to-pno` to `~/.claude/skills/audio-to-pno`. Copy them again after a change.
+Copy `skill/pno` to `~/.claude/skills/pno` and `skill/audio-to-pno` without its `tests` folder to `~/.claude/skills/audio-to-pno`. Copy them again after a change.
 
 ## Tests
 
@@ -63,9 +63,9 @@ cargo test
 - The corpus test needs MusicXML files that are not in the repo:
 
   ```sh
-  PNO_CORPUS=<folder> cargo test --test corpus -- --ignored --nocapture
+  PNO_CORPUS=<folder> cargo test --release --test corpus -- --ignored --nocapture
   ```
 
   `PNO_CORPUS` is a path list. `PNO_CORPUS_VERBOSE` prints each file. The README section "Corpus coverage" has the last results.
 
-The tests of `a2p.py` measure accuracy on audio data that cannot be in the repo. See [audio-to-pno](audio-to-pno.md#accuracy-and-tests).
+`~/.cache/audio-to-pno/venv/Scripts/python -I -m unittest discover -s skill/audio-to-pno/tests` runs the unit tests of `a2p.py` (`venv/bin/python` on Linux and macOS; no models, no network). Its accuracy tests use audio data that cannot be in the repo. See [audio-to-pno](audio-to-pno.md#accuracy-and-tests).

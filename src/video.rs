@@ -105,7 +105,7 @@ fn keys() -> Vec<Key> {
 }
 
 // The time in seconds of each tempo change, to turn ticks into seconds.
-fn seconds(tempo: &[(f64, f64)], tick: f64) -> f64 {
+pub(crate) fn seconds(tempo: &[(f64, f64)], tick: f64) -> f64 {
     let mut s = 0.0;
     let mut from = 0.0;
     let mut qpm = 120.0;

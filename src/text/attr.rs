@@ -69,7 +69,9 @@ pub fn escape(s: &str) -> String {
 
 fn number(v: &str) -> Result<f64, String> {
     v.parse::<f64>()
-        .map_err(|_| format!("`{v}` is not a number"))
+        .ok()
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| format!("`{v}` is not a number"))
 }
 
 fn signed(v: &str) -> Result<f64, String> {

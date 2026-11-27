@@ -71,14 +71,53 @@ pub fn parse(text: &str) -> Parsed {
         diags.push(Diag::error(
             1,
             "header",
-            "the first line of a file is `@ format=1`",
+            "the header needs `@ format=1`",
         ));
     }
-    let bars = assemble(lines, &header, &mut diags);
+    let mut bars = assemble(lines, &header, &mut diags);
+    mark_extended(&mut bars);
     Parsed {
         score: Score { header, bars },
         diags,
     }
+}
+
+// A `-` that `extend` could not join to a text extends it: across a barline or into a group.
+fn mark_extended(bars: &mut [Bar]) {
+    let mut last: Vec<(Lane, Option<&mut Tok>)> = Vec::new();
+    for line in bars.iter_mut().flat_map(|b| b.lines.iter_mut()) {
+        let i = match last.iter().position(|(l, _)| *l == line.lane) {
+            Some(i) => i,
+            None => {
+                last.push((line.lane, None));
+                last.len() - 1
+            }
+        };
+        for tok in toks_mut(&mut line.els) {
+            if *tok == Tok::Gap {
+                continue;
+            }
+            if *tok == Tok::Cont {
+                match last[i].1.as_deref_mut() {
+                    Some(Tok::Text(t)) => t.ext = true,
+                    Some(Tok::Tempo(t)) if t.text.is_some() => t.ext = true,
+                    _ => {}
+                }
+            }
+            last[i].1 = Some(tok);
+        }
+    }
+}
+
+fn toks_mut(els: &mut [El]) -> Vec<&mut Tok> {
+    let mut out = Vec::new();
+    for e in els {
+        match &mut e.kind {
+            ElKind::Tok(t) => out.push(t),
+            ElKind::Group(_, c) => out.extend(toks_mut(c)),
+        }
+    }
+    out
 }
 
 fn header_attr(rest: &str) -> Result<Attr, String> {
@@ -272,6 +311,9 @@ fn group_head(c: &[char], i: &mut usize) -> Result<Option<GroupHead>, String> {
         };
         if n < 2 {
             return Err("a tuplet number is 2 or more".into());
+        }
+        if ratio == Some(0) {
+            return Err("the second number of a tuplet ratio is 1 or more".into());
         }
         GroupHead::Tuplet {
             num: n,
@@ -724,9 +766,13 @@ fn extend(
     dur: Frac,
     nesting: Nesting,
 ) -> Result<(), LayoutError> {
-    // Outside a voice lane a group is only a time grid, so a `-` after it continues the span.
-    let after_group = matches!(els.last().map(|e| &e.kind), Some(ElKind::Group(..)));
-    if after_group && !lane.is_voice() {
+    // Outside a voice lane a group is only a time grid and an `x` is outside the time of the bar,
+    // so a `-` after either continues the span.
+    let after_grid = matches!(
+        els.last().map(|e| &e.kind),
+        Some(ElKind::Group(..) | ElKind::Tok(Tok::Gap))
+    );
+    if after_grid && !lane.is_voice() {
         els.push(El {
             start,
             dur,

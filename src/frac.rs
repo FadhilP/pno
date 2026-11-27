@@ -187,11 +187,32 @@ impl NoteValue {
         length * Frac::new((1 << (self.dots + 1)) - 1, 1 << self.dots)
     }
 
+    // The written values that MusicXML has: a 256th to a breve.
+    pub const LOG2: std::ops::RangeInclusive<i32> = -8..=1;
+
+    pub fn shortest() -> Frac {
+        NoteValue {
+            log2: *Self::LOG2.start(),
+            dots: 0,
+        }
+        .frac()
+    }
+
+    pub fn longest() -> Frac {
+        NoteValue {
+            log2: *Self::LOG2.end(),
+            dots: 0,
+        }
+        .frac()
+    }
+
     pub fn of(d: Frac) -> Option<NoteValue> {
         for dots in 0..=3u8 {
             let factor = Frac::new((1 << (dots + 1)) - 1, 1 << dots);
             if let Some(log2) = (d / factor).log2() {
-                return Some(NoteValue { log2, dots });
+                return Self::LOG2
+                    .contains(&log2)
+                    .then_some(NoteValue { log2, dots });
             }
         }
         None

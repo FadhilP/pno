@@ -30,8 +30,21 @@ pub struct TokKey {
 pub struct TokSrc {
     pub end: Frac,
     pub tie_starts: Vec<(Part, usize)>,
-    pub velocities: Vec<(Part, Vec<f64>)>,
+    pub velocities: Vec<(Part, Vec<SrcVelocity>)>,
     pub slurs: Vec<(Part, SrcSlur)>,
+}
+
+// `mark`: the lasting mark that set the level of a note with no velocity of its own, and its bar.
+#[derive(Clone, Copy, Debug)]
+pub struct SrcVelocity {
+    pub value: f64,
+    pub mark: Option<(usize, DynMark)>,
+}
+
+impl SrcVelocity {
+    fn own(value: f64) -> SrcVelocity {
+        SrcVelocity { value, mark: None }
+    }
 }
 
 pub struct MarkVelocity {
@@ -673,7 +686,7 @@ fn voice_line(
     lane: Lane,
     notes: &[&SrcNote],
     layout: &BarLayout,
-    level: &dyn Fn(Frac) -> f64,
+    level: &dyn Fn(Frac) -> SrcVelocity,
     toks: &mut BTreeMap<TokKey, TokSrc>,
 ) -> Result<Vec<El>, String> {
     let number = cx.number;
@@ -727,23 +740,32 @@ fn voice_line(
                 Head::Chord(leaf.src.iter().filter_map(|n| cx.note(n, home)).collect())
             }
         };
-        let marks = cx.tok_marks(&leaf.src);
-        let slash_of = |g: &[&SrcNote]| g[0].grace.as_ref().is_some_and(|x| x.slash);
-        let mixed_slash = leaf
-            .graces
-            .iter()
-            .any(|g| slash_of(g) != slash_of(&leaf.graces[0]));
-        if mixed_slash {
-            cx.rep.drop(Row::GraceSlash);
+        let mut marks = cx.tok_marks(&leaf.src);
+        if !matches!(head, Head::Chord(_)) {
+            if !leaf.graces.is_empty() || !leaf.afters.is_empty() {
+                return Err(stop("a grace note on a rest", number));
+            }
+            let all = marks.len();
+            marks.retain(|m| m.on_rest());
+            if marks.len() < all {
+                cx.rep.note(format!(
+                    "measure {number}: a note mark on a rest is dropped"
+                ));
+            }
         }
-        let grace = (!leaf.graces.is_empty()).then(|| Grace {
-            slash: slash_of(&leaf.graces[0]),
-            notes: leaf.graces.iter().map(|g| cx.grace_note(g, home)).collect(),
-        });
-        let after = (!leaf.afters.is_empty()).then(|| Grace {
-            slash: false,
-            notes: leaf.afters.iter().map(|g| cx.grace_note(g, home)).collect(),
-        });
+        let slash_of = |g: &[&SrcNote]| g[0].grace.as_ref().is_some_and(|x| x.slash);
+        let mut grace_of = |groups: &[Vec<&SrcNote>]| {
+            let first = groups.first()?;
+            if groups.iter().any(|g| slash_of(g) != slash_of(first)) {
+                cx.rep.drop(Row::GraceSlash);
+            }
+            Some(Grace {
+                slash: slash_of(first),
+                notes: groups.iter().map(|g| cx.grace_note(g, home)).collect(),
+            })
+        };
+        let grace = grace_of(&leaf.graces);
+        let after = grace_of(&leaf.afters);
         let ev = Event {
             grace,
             head,
@@ -780,7 +802,7 @@ fn voice_line(
     Ok(with_x(nested, layout))
 }
 
-fn tok_src(leaf: &VoiceLeaf, layout: &BarLayout, level: &dyn Fn(Frac) -> f64) -> TokSrc {
+fn tok_src(leaf: &VoiceLeaf, layout: &BarLayout, level: &dyn Fn(Frac) -> SrcVelocity) -> TokSrc {
     let mut src = TokSrc {
         end: leaf.start + leaf.dur,
         ..TokSrc::default()
@@ -795,9 +817,12 @@ fn tok_src(leaf: &VoiceLeaf, layout: &BarLayout, level: &dyn Fn(Frac) -> f64) ->
                 src.tie_starts.push((part, k));
             }
         }
-        let vels: Vec<f64> = pitched
+        let vels: Vec<SrcVelocity> = pitched
             .iter()
-            .map(|n| n.velocity.unwrap_or_else(|| level(n.start + layout.lead)))
+            .map(|n| match n.velocity {
+                Some(v) => SrcVelocity::own(v),
+                None => level(n.start + layout.lead),
+            })
             .collect();
         src.velocities.push((part, vels));
         for n in notes {
@@ -946,7 +971,7 @@ fn mark_lines(
                  staff: Staff,
                  t: Frac| {
         let same = |o: &OpenSpan| o.kind == kind && o.number == number;
-        let own_staff = |o: &OpenSpan| matches!(o.lane, Lane::Mark(s, ..) if s == staff);
+        let own_staff = |o: &OpenSpan| o.lane.staff() == Some(staff);
         let Some(i) = open
             .iter()
             .position(|o| same(o) && own_staff(o))
@@ -1383,48 +1408,77 @@ fn pedal_line(
     })
 }
 
+type LevelMark = (Frac, Staff, f64, Option<DynMark>);
+
 fn source_levels(
     m: &SrcMeasure,
+    bar: usize,
     lead: Frac,
-    carried: f64,
-) -> (Vec<(Frac, f64, Option<DynMark>)>, f64) {
-    let mut marks: Vec<(Frac, f64, Option<DynMark>)> = m
+    carried: [SrcVelocity; 2],
+) -> (Vec<LevelMark>, [SrcVelocity; 2]) {
+    let mut marks: Vec<LevelMark> = m
         .dirs
         .iter()
         .filter_map(|d| match &d.kind {
-            DirKind::DynText(DynText { level: Some(v), .. }) => Some((d.t + lead, *v, None)),
-            DirKind::Dyn { mark, velocity: v } => Some((
-                d.t + lead,
-                *v,
-                mark.mark.is_momentary().then_some(mark.mark),
-            )),
+            DirKind::DynText(DynText { level: Some(v), .. }) => {
+                Some((d.t + lead, d.staff, *v, None))
+            }
+            DirKind::Dyn { mark, velocity: v } => Some((d.t + lead, d.staff, *v, Some(mark.mark))),
             _ => None,
         })
         .collect();
     marks.sort_by_key(|m| m.0);
-    let mut last = carried;
-    for (_, v, mom) in &marks {
-        last = match mom {
-            None => *v,
-            Some(d) => d.after().map_or(last, DynMark::default_velocity),
-        };
-    }
-    (marks, last)
+    let next = [Staff::Upper, Staff::Lower].map(|staff| {
+        let mut last = carried[usize::from(staff.number() - 1)];
+        for (_, _, v, mark) in staff_marks(&marks, staff) {
+            last = level_after(last, bar, *v, *mark);
+        }
+        last
+    });
+    (marks, next)
 }
 
-fn level_at(marks: &[(Frac, f64, Option<DynMark>)], carried: f64, t: Frac) -> f64 {
-    let mut level = carried;
-    for (at, v, mom) in marks {
+// As in `Analysis::mark_at`: a mark applies to both staves unless the other staff has one at its time.
+fn staff_marks(marks: &[LevelMark], staff: Staff) -> impl Iterator<Item = &LevelMark> {
+    marks.iter().filter(move |(at, st, ..)| {
+        *st == staff
+            || !marks
+                .iter()
+                .any(|(at2, st2, ..)| at2 == at && *st2 == staff)
+    })
+}
+
+fn level_at(
+    marks: &[LevelMark],
+    bar: usize,
+    carried: [SrcVelocity; 2],
+    staff: Staff,
+    t: Frac,
+) -> SrcVelocity {
+    let mut level = carried[usize::from(staff.number() - 1)];
+    for (at, _, v, mark) in staff_marks(marks, staff) {
         if *at > t {
             break;
         }
-        level = match mom {
-            None => *v,
-            Some(_) if *at == t => *v,
-            Some(d) => d.after().map_or(level, DynMark::default_velocity),
+        level = match mark {
+            Some(d) if d.is_momentary() && *at == t => SrcVelocity::own(*v),
+            _ => level_after(level, bar, *v, *mark),
         };
     }
     level
+}
+
+fn level_after(level: SrcVelocity, bar: usize, v: f64, mark: Option<DynMark>) -> SrcVelocity {
+    match mark {
+        Some(d) if d.is_momentary() => d
+            .after()
+            .map_or(level, |p| SrcVelocity::own(p.default_velocity())),
+        Some(d) => SrcVelocity {
+            value: v,
+            mark: Some((bar, d)),
+        },
+        None => SrcVelocity::own(v),
+    }
 }
 
 fn header_of(src: &Source, rep: &mut Report) -> Vec<Attr> {
@@ -1466,7 +1520,7 @@ pub fn build(src: &Source, keep: Keep, rep: &mut Report) -> Result<Built, String
     let mut pedal_held = false;
     let mut pedal_style = None;
     let mut pause = None;
-    let mut level = crate::analysis::DEFAULT_VELOCITY;
+    let mut level = [SrcVelocity::own(crate::analysis::DEFAULT_VELOCITY); 2];
     let mut numbers = Vec::new();
     let mut rounded = Vec::new();
     let numbered_by_staff = src
@@ -1521,10 +1575,9 @@ pub fn build(src: &Source, keep: Keep, rep: &mut Report) -> Result<Built, String
             attrs.push(Attr::Cells(n));
         }
         let layout = lay.layout.clone();
-        let (lv_marks, next_level) = source_levels(m, layout.lead, level);
+        let (lv_marks, next_level) = source_levels(m, bi, layout.lead, level);
         let carried_level = level;
         level = next_level;
-        let at = |t: Frac| level_at(&lv_marks, carried_level, t);
         let mut lines = Vec::new();
         let voices = group_voices(m, &m.number, home_staff)?;
         let mut onsets = Vec::new();
@@ -1532,6 +1585,8 @@ pub fn build(src: &Source, keep: Keep, rep: &mut Report) -> Result<Built, String
             for n in notes.iter().filter(|n| n.grace.is_none() && !n.chord) {
                 onsets.push((lane.staff().unwrap_or(Staff::Upper), n.start + layout.lead));
             }
+            let staff = lane.staff().unwrap_or(Staff::Upper);
+            let at = |t: Frac| level_at(&lv_marks, bi, carried_level, staff, t);
             let els = voice_line(&mut cx, bi, *lane, notes, &layout, &at, &mut toks)?;
             lines.push(Line {
                 lane: *lane,

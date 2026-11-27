@@ -245,20 +245,21 @@ fn split_els(els: &mut Vec<El>, factor: Frac, bounds: Option<&[Frac]>) {
     for mut e in els.drain(..) {
         match &mut e.kind {
             ElKind::Group(head, children) => {
-                let (a, b) = match *head {
-                    GroupHead::Tremolo { .. } => (2, 1),
-                    GroupHead::Tuplet { num, ratio, .. } => (
-                        num,
-                        ratio
-                            .or_else(|| write::default_ratio(num, e.dur))
-                            .unwrap_or(num),
-                    ),
+                // A group with no valid ratio has no note values to split into; check reports it.
+                let ratio = match *head {
+                    GroupHead::Tremolo { .. } => Some((2, 1)),
+                    GroupHead::Tuplet { num, ratio, .. } => ratio
+                        .or_else(|| write::default_ratio(num, e.dur))
+                        .filter(|&b| (e.dur / i64::from(b)).is_pow2())
+                        .map(|b| (num, b)),
                 };
-                split_els(
-                    children,
-                    factor * Frac::new(i64::from(a), i64::from(b)),
-                    None,
-                );
+                if let Some((a, b)) = ratio {
+                    split_els(
+                        children,
+                        factor * Frac::new(i64::from(a), i64::from(b)),
+                        None,
+                    );
+                }
                 out.push(e);
             }
             ElKind::Tok(Tok::Event(ev))
@@ -287,6 +288,10 @@ fn pieces(start: Frac, dur: Frac, factor: Frac, bounds: Option<&[Frac]>) -> Vec<
     if NoteValue::of(dur * factor).is_some() {
         return vec![dur];
     }
+    // No split gives a note value to a run shorter than the shortest one; check reports it.
+    if dur * factor < NoteValue::shortest() {
+        return vec![dur];
+    }
     let end = start + dur;
     if let Some(b) = bounds {
         for &t in b.iter().rev().filter(|t| **t > start && **t < end) {
@@ -299,7 +304,7 @@ fn pieces(start: Frac, dur: Frac, factor: Frac, bounds: Option<&[Frac]>) -> Vec<
         }
     }
     let written = dur * factor;
-    let mut v = Frac::int(4);
+    let mut v = NoteValue::longest();
     while v > written {
         v = v / 2;
     }

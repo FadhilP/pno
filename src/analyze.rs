@@ -3,16 +3,18 @@ use std::fmt::Write as _;
 
 use crate::analysis::{Analysis, NoteRef, Part, PedalAction};
 use crate::frac::Frac;
-use crate::model::{Head, Ottava, Pitch, PitchMark, Score, Staff, TokMark};
+use crate::model::{Head, Lane, Pitch, PitchMark, Score, Staff, TokMark};
 use crate::text::write::write_line;
 
-struct Key {
-    pitch: Pitch,
-    hand: Staff,
-    start: Frac,
-    end: Frac,
-    tied: bool,
-    velocity: u8,
+pub(crate) struct Key {
+    pub pitch: Pitch,
+    pub hand: Staff,
+    pub lane: Lane,
+    pub bar: usize,
+    pub start: Frac,
+    pub end: Frac,
+    pub tied: bool,
+    pub velocity: u8,
 }
 
 impl Key {
@@ -29,21 +31,7 @@ impl Key {
     }
 }
 
-fn sounding(p: Pitch, ottava: Option<Ottava>) -> Pitch {
-    let shift = match ottava {
-        Some(Ottava::Up8) => 1,
-        Some(Ottava::Down8) => -1,
-        Some(Ottava::Up15) => 2,
-        Some(Ottava::Down15) => -2,
-        None => 0,
-    };
-    Pitch {
-        octave: p.octave + shift,
-        ..p
-    }
-}
-
-fn keys(a: &Analysis) -> Vec<Key> {
+pub(crate) fn keys(a: &Analysis) -> Vec<Key> {
     let mut out = Vec::new();
     for (id, leaf) in a
         .leaves
@@ -63,7 +51,6 @@ fn keys(a: &Analysis) -> Vec<Key> {
         let Some(hand) = leaf.lane.staff() else {
             continue;
         };
-        let ottava = a.ottava_at(hand, leaf.bar, leaf.start);
         for (note, n) in notes
             .iter()
             .enumerate()
@@ -75,12 +62,14 @@ fn keys(a: &Analysis) -> Vec<Key> {
                 note,
             };
             out.push(Key {
-                pitch: sounding(n.pitch, ottava),
+                pitch: n.pitch,
                 hand,
+                lane: leaf.lane,
+                bar: leaf.bar,
                 start: a.abs(leaf.bar, leaf.start),
                 end: a.abs(leaf.bar, leaf.end()),
                 tied: n.tied,
-                velocity: a.velocity(r).note.round().clamp(1.0, 127.0) as u8,
+                velocity: a.velocity(r).round().clamp(1.0, 127.0) as u8,
             });
         }
     }
@@ -120,7 +109,7 @@ fn pedal_held(k: &Key, t: Frac, down: &[(Frac, Frac)]) -> bool {
 fn position(score: &Score, bar: usize, t: Frac) -> String {
     let layout = &score.bars[bar].layout;
     let label = &score.bars[bar].label;
-    if t >= layout.lead + layout.full {
+    if t >= layout.total() - layout.trail {
         return format!("{label} end");
     }
     let ci = layout.cell_at(t);
@@ -147,15 +136,19 @@ fn release(k: &Key, down: &[(Frac, Frac)]) -> Frac {
         .map_or(k.end, |(_, e)| *e)
 }
 
+// The pedal events as (bar, time in the bar); an event at a barline is in the next bar.
+pub(crate) fn pedal_times(a: &Analysis) -> Vec<(usize, Frac)> {
+    a.pedals.iter().map(|p| bar_time(a, p.bar, p.at)).collect()
+}
+
 fn onsets(a: &Analysis, keys: &[Key], bars: &[usize]) -> Vec<(usize, Frac)> {
     let attacks = a
         .leaves
         .iter()
         .filter(|l| keys.iter().any(|k| k.attacked_at(a.abs(l.bar, l.start))))
         .map(|l| (l.bar, l.start));
-    let pedals = a.pedals.iter().map(|p| bar_time(a, p.bar, p.at));
     let mut out: Vec<(usize, Frac)> = attacks
-        .chain(pedals)
+        .chain(pedal_times(a))
         .filter(|(bar, _)| bars.contains(bar))
         .collect();
     out.sort();
@@ -374,7 +367,7 @@ fn clashes(a: &Analysis, keys: &[Key], bars: &[usize], which: Dissonances, out: 
             for l in hand(Staff::Lower) {
                 if (r.attacked_at(at) || l.attacked_at(at)) && long(r, l) {
                     found.push((
-                        r.midi() - l.midi(),
+                        (r.midi() - l.midi()).abs(),
                         format!("rh {} / lh {}", r.pitch, l.pitch),
                     ));
                 }
@@ -411,7 +404,7 @@ fn clashes(a: &Analysis, keys: &[Key], bars: &[usize], which: Dissonances, out: 
     }
 }
 
-fn hand_text(score: &Score, bar: usize, hand: Staff) -> String {
+fn hand_text(score: &Score, bar: usize, hand: Staff) -> Result<String, String> {
     let b = &score.bars[bar];
     let mut lines: Vec<_> = b
         .lines
@@ -421,27 +414,32 @@ fn hand_text(score: &Score, bar: usize, hand: Staff) -> String {
     lines.sort_by_key(|l| l.lane.order());
     let mut out = String::new();
     for l in lines {
-        let text = write_line(l.lane, &l.els, &b.layout).unwrap_or_default();
+        let text = write_line(l.lane, &l.els, &b.layout)
+            .map_err(|e| format!("{} {}: {e}", b.label, l.lane))?;
         let _ = writeln!(out, "{} {text}", l.lane);
     }
-    out
+    Ok(out)
 }
 
-fn repeats(score: &Score, bars: &[usize], out: &mut String) {
+fn repeats(score: &Score, bars: &[usize], out: &mut String) -> Result<(), String> {
     out.push_str("bars equal to an earlier bar:\n");
+    let last = bars.iter().max().map_or(0, |b| b + 1);
+    let texts = |hand: Staff| {
+        (0..last)
+            .map(|b| hand_text(score, b, hand))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let upper = texts(Staff::Upper)?;
+    let lower = if score.one_staff() {
+        upper.clone()
+    } else {
+        texts(Staff::Lower)?
+    };
     let mut none = true;
     for &bar in bars {
         let label = &score.bars[bar].label;
-        let same = |hand: Staff| {
-            let text = hand_text(score, bar, hand);
-            (0..bar).find(|b| hand_text(score, *b, hand) == text)
-        };
-        let lower = if score.one_staff() {
-            same(Staff::Upper)
-        } else {
-            same(Staff::Lower)
-        };
-        match (same(Staff::Upper), lower) {
+        let same = |texts: &[String]| texts[..bar].iter().position(|t| *t == texts[bar]);
+        match (same(&upper), same(&lower)) {
             (Some(r), Some(l)) if r == l => {
                 let _ = writeln!(out, "{label} = {}", score.bars[r].label);
                 none = false;
@@ -459,13 +457,14 @@ fn repeats(score: &Score, bars: &[usize], out: &mut String) {
     if none {
         out.push_str("none\n");
     }
+    Ok(())
 }
 
-pub fn analyze(a: &Analysis, bars: &[usize], which: Dissonances) -> String {
+pub fn analyze(a: &Analysis, bars: &[usize], which: Dissonances) -> Result<String, String> {
     let keys = keys(a);
     let mut out = String::new();
     chords(a, &keys, bars, &mut out);
     clashes(a, &keys, bars, which, &mut out);
-    repeats(a.score, bars, &mut out);
-    out
+    repeats(a.score, bars, &mut out)?;
+    Ok(out)
 }

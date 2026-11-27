@@ -13,7 +13,7 @@ use crate::model::{
 };
 use crate::perform::TICKS_PER_QUARTER;
 
-const MUSICXML_VELOCITY_BASE: f64 = 90.0;
+pub const MUSICXML_VELOCITY_BASE: f64 = 90.0;
 
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -308,7 +308,7 @@ fn measure(ctx: &Ctx, b: usize, state: &mut State, out: &mut String) -> Result<(
             _ => {}
         }
     }
-    left_barline(a, b, out);
+    left_barline(ctx, b, out);
     attributes(ctx, b, state, out);
     let mut streams: Vec<(Lane, Vec<Item>)> = Vec::new();
     let mut lines: Vec<&crate::model::Line> =
@@ -362,7 +362,7 @@ fn measure(ctx: &Ctx, b: usize, state: &mut State, out: &mut String) -> Result<(
         move_to(out, &mut cursor, d.t);
         out.push_str(&d.xml);
     }
-    right_barline(a, b, out);
+    right_barline(ctx, b, out);
     out.push_str("    </measure>\n");
     Ok(())
 }
@@ -406,10 +406,13 @@ fn volta_numbers(n: &[u32]) -> (String, String) {
     (list.join(","), format!("{}.", list.join(", ")))
 }
 
-fn left_barline(a: &Analysis, b: usize, out: &mut String) {
-    let bar = &a.score.bars[b];
+fn left_barline(ctx: &Ctx, b: usize, out: &mut String) {
+    let bar = &ctx.a.score.bars[b];
     let (start, _) = repeat(bar);
-    let prev = b.checked_sub(1).map(|p| &a.score.bars[p]);
+    let prev = b
+        .checked_sub(1)
+        .filter(|p| ctx.range.contains(p))
+        .map(|p| &ctx.a.score.bars[p]);
     let volta_start = volta(bar).filter(|(n, _)| prev.and_then(volta).map(|(p, _)| p) != Some(*n));
     if !start && volta_start.is_none() {
         return;
@@ -431,14 +434,16 @@ fn left_barline(a: &Analysis, b: usize, out: &mut String) {
     out.push_str("      </barline>\n");
 }
 
-fn right_barline(a: &Analysis, b: usize, out: &mut String) {
-    let bar = &a.score.bars[b];
+fn right_barline(ctx: &Ctx, b: usize, out: &mut String) {
+    let bar = &ctx.a.score.bars[b];
     let (_, end) = repeat(bar);
     let style = bar.attrs.iter().find_map(|a| match a {
         Attr::Barline { style, fermata } => Some((*style, *fermata)),
         _ => None,
     });
-    let next = a.score.bars.get(b + 1);
+    let next = Some(b + 1)
+        .filter(|n| ctx.range.contains(n))
+        .map(|n| &ctx.a.score.bars[n]);
     let volta_end = volta(bar).filter(|(n, _)| next.and_then(volta).map(|(x, _)| x) != Some(*n));
     if end.is_none() && style.is_none() && volta_end.is_none() {
         return;
@@ -741,6 +746,7 @@ fn leaf_items(ctx: &Ctx, id: usize, leaf: &Leaf, items: &mut Vec<Item>) -> Resul
     };
     chord_xml(ctx, leaf, ev, &nc, &mut xml)?;
     if let Some(g) = &ev.after {
+        let slash = if g.slash { " slash=\"yes\"" } else { "" };
         for (gi, gn) in g.notes.iter().enumerate() {
             let nc = NoteCtx {
                 leaf: id,
@@ -749,7 +755,9 @@ fn leaf_items(ctx: &Ctx, id: usize, leaf: &Leaf, items: &mut Vec<Item>) -> Resul
                 marks: &gn.marks,
                 dur: 0,
                 type_xml: grace_type_xml(gn, g.notes.len()),
-                grace: Some("        <grace steal-time-previous=\"50\"/>\n".to_string()),
+                grace: Some(format!(
+                    "        <grace{slash} steal-time-previous=\"50\"/>\n"
+                )),
             };
             chord_xml(ctx, leaf, ev, &nc, &mut xml)?;
         }
@@ -1052,11 +1060,11 @@ fn note_attrs(ctx: &Ctx, r: NoteRef, n: &Note) -> Result<String, String> {
     let vel = a.velocity(r);
     let leaf = &a.leaves[r.leaf];
     let reader = a.reader_level_at(Analysis::home_staff(leaf.lane), leaf.bar, leaf.start);
-    if vel.note != reader {
+    if vel != reader {
         let _ = write!(
             attrs,
             " dynamics=\"{}\"",
-            num(vel.note / MUSICXML_VELOCITY_BASE * 100.0)
+            num(vel / MUSICXML_VELOCITY_BASE * 100.0)
         );
     }
     for m in &n.marks {
@@ -1422,28 +1430,47 @@ fn articulations(a: &Analysis, nc: &NoteCtx, r: NoteRef) -> String {
     s
 }
 
+// A `:trl` line stops on the first note of the chord where the last tie chain from its chord ends.
 fn wavy_line_ends_here(a: &Analysis, r: NoteRef) -> bool {
-    a.leaves.iter().enumerate().any(|(id, l)| {
+    let is_line = |m: &TokMark| {
+        matches!(
+            m,
+            TokMark::Ornament {
+                kind: OrnamentKind::TrillLine,
+                ..
+            }
+        )
+    };
+    a.leaves.iter().enumerate().any(|(leaf, l)| {
         let Some(ev) = l.event() else { return false };
-        let has_line = ev.marks.iter().any(|m| {
-            matches!(
-                m,
-                TokMark::Ornament {
-                    kind: OrnamentKind::TrillLine,
-                    ..
-                }
-            )
-        });
-        if !has_line {
-            return false;
-        }
-        let start = NoteRef {
-            leaf: id,
-            part: Part::Main,
-            note: 0,
-        };
-        tie_chain_end(a, start) == r
+        chord_parts(ev)
+            .into_iter()
+            .filter(|(_, marks, _)| marks.iter().any(is_line))
+            .any(|(part, _, count)| {
+                let end = (0..count)
+                    .map(|note| tie_chain_end(a, NoteRef { leaf, part, note }))
+                    .max_by_key(|e| {
+                        let l = &a.leaves[e.leaf];
+                        (a.abs(l.bar, l.start), e.part)
+                    });
+                end.is_some_and(|e| NoteRef { note: 0, ..e } == r)
+            })
     })
+}
+
+// The grace, main and after-grace chords of an event, with their marks and number of notes.
+fn chord_parts(ev: &Event) -> Vec<(Part, &[TokMark], usize)> {
+    let graces = ev.grace.as_ref().map_or(&[][..], |g| g.notes.as_slice());
+    let afters = ev.after.as_ref().map_or(&[][..], |g| g.notes.as_slice());
+    let mut out: Vec<(Part, &[TokMark], usize)> = Vec::new();
+    for (i, gn) in graces.iter().enumerate() {
+        out.push((Part::Grace(i), &gn.marks, gn.notes.len()));
+    }
+    out.push((Part::Main, &ev.marks, ev.notes().len()));
+    for (i, gn) in afters.iter().enumerate() {
+        out.push((Part::After(i), &gn.marks, gn.notes.len()));
+    }
+    out
 }
 
 type Direction = (Item, Staff);
@@ -1642,7 +1669,7 @@ fn directions(ctx: &Ctx, b: usize) -> Result<Vec<Direction>, String> {
     Ok(out)
 }
 
-// The pedal marks of bar `b`, below the lower staff (the only staff with staves=1).
+// The pedal marks of bar `b`, below the lower staff, or below the only staff with staves=1.
 fn pedal_directions(ctx: &Ctx, b: usize) -> Result<Vec<Direction>, String> {
     let a = ctx.a;
     let staff = if a.score.one_staff() {

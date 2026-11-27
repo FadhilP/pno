@@ -11,15 +11,15 @@ A `pno` file is a piano score as text: one line for each bar and lane. A text ed
 
 1. A MusicXML, `.mxl` or `.mscz` file: `pno import score.musicxml` writes `score.pno`. The report lists what the format does not keep.
 2. Read only the bars you need: search for lines that start with the bar number (`^9 `). A pickup bar is bar 0.
-3. Before you change the music, look at it. `BARS` is a range or a list (`9-10,13-14`); without it, all bars.
+3. Before you change the music, look at it. `BARS` is a range or a list (`9-10,13-14`); without it, all bars. `check`, `sound` and `analyze` take a list. `render`, `export --bars`, `bars` and `transpose` take one range only (`9-14`).
    - `pno sound score.pno 9-10,13-14`: the pitches of each hand at each onset (`lh ... | rh ...`). A `~` after a pitch is a note that sounds from before. `--pedal` adds the notes that the pedal holds (`*`). `--velocity` adds the MIDI velocity of each new note (`C5@80`), to check the balance of the hands. Set the balance with `@ vel.rh=-8` (a lane level) and `@ voicing.rh=-12` (each chord note softer than the main note: top in `rh`, bottom in `lh`, or the pitch with `^m`), not with `^v` on each chord pitch (`pno spec 3.5`).
    - `pno analyze score.pno`: the chord of each beat, strong dissonances that sound together a beat or more (`--all` adds the mild ones) between the hands and of an inner or bass note with a note that the pedal holds (pedal blur; the tune can step under the pedal), and bars that repeat an earlier bar.
 4. Edit the lines with `pno set` (see below). If you edit the text in another way, read the result: a `sed` with no match changes nothing and says nothing.
-5. `pno fmt score.pno` until it prints `ok: N bars, M warnings`. It writes the canonical form (column padding too), then checks the full file. Each error gives the bar, the lane and the cell; most give a correction. Warnings (hands cross, a wide span in one hand, a note outside the piano) do not stop the work, but read them.
+5. `pno fmt score.pno` until it prints `ok: N bars, M warnings`. It writes the canonical form (column padding too), then checks the full file. If the file does not parse, it writes nothing. `pno fmt --fix score.pno` also splits each `-` run that is not one written value into tied notes, and numbers the bars again in sequence. Each error gives the bar, the lane and the cell; most give a correction. Warnings (hands cross, a wide span in one hand, a note outside the piano) do not stop the work, but read them.
 6. Render one time, after the edit, if the look matters (beams, voices, marks): `pno render score.pno 9-14 -o bars.png`, then look at the image. Line breaks in a range render are not the line breaks of the score; for the page layout, use `pno render score.pno`.
 7. Export: `pno export score.pno OUT...`. The extension of each output selects its format; one command can write several, for example `pno export score.pno out.mid out.musicxml out.pdf out.mp4 --sound piano.sfz --humanize --phrase --sheet top`. MIDI, audio and video then play the same performance.
-   - Default: always add `--humanize` and `--phrase`, and `--sheet top` when the outputs have a video. Leave one out only when the user asks.
-   - MusicXML and MIDI are direct. PDF, PNG and SVG go through MuseScore and show no pedal marks; MusicXML, `.mxl` and `.mscz` keep them, and the pedal still plays.
+   - Default: add `--humanize` and `--phrase` when the outputs include MIDI, or audio or video with `--sound`. They apply only to that output, and the command stops if no output uses them. With them, each audio output needs `--sound`: MuseScore audio plays only the notation. Add `--sheet top` when the outputs have a video. Leave one out only when the user asks.
+   - MusicXML and MIDI are direct. PDF, PNG and SVG go through MuseScore and show no pedal marks; MusicXML, `.mxl` and `.mscz` keep them, and the pedal still plays. `pno render` shows the pedal marks.
    - Audio (`.wav`, `.mp3`, `.flac`, `.ogg`) and video (`.mp4`, falling notes on a keyboard) need `--sound piano.sfz` (sfizz; ffmpeg for all but `.wav`).
    - Video colours: `--colors RH,LH` in hex. Choose two colours whose mood fits the music. Any hue is free, violet too, but not grey or black. Each colour needs a contrast of 4.5:1 or more on the dark background, and the two must be easy to tell apart. Without `--colors`, `rh` is green and `lh` is blue.
    - `--humanize` adds small changes of timing and velocity and a final ritardando. It prints its seed; `--seed N` repeats the performance. `--bars 9-14` plays only those bars. Tempo words such as "rit." and "a tempo" always play.
@@ -27,7 +27,7 @@ A `pno` file is a piano score as text: one line for each bar and lane. A text ed
 
 `sound`, `analyze`, `render` and `export` stop with the errors of `check` if the file has errors. `pno check score.pno 9-10` shows only the messages of bars 9-10, but prints `ok` only if the full file is correct.
 
-Structural edits: `pno bars insert|delete|copy` and `pno transpose`. To change bars, prefer `pno set score.pno '9 lh | C3 | - | - | - |' '9 rh2 | ...'`: each line replaces the line with the same bar and lane, or adds that lane to the bar, and the command prints the changed lines. The file must be formatted (`pno fmt`) and correct; these commands write it only if the result passes `check`.
+Structural edits: `pno bars insert|delete|copy` and `pno transpose`. To change bars, prefer `pno set score.pno '9 lh | C3 | - | - | - |' '9 rh2 | ...'`: each line replaces the line with the same bar and lane, or adds that lane to the bar, and the command prints the changed lines. `pno set` takes bar lines only. Edit a header `@` line (a line with no bar number, such as `@ vel.rh=-8`) in the text. A bar `@` line (`9 @ vel.rh=-8`) is replaced as a whole: write again each value of it that you keep. The file must be formatted (`pno fmt`) and correct; these commands write it only if the result passes `check`.
 
 ## Grammar
 
@@ -42,7 +42,7 @@ Structural edits: `pno bars insert|delete|copy` and `pno transpose`. To change b
 ```
 
 - A line is `<bar> <lane> | cell | cell | ... |`. A cell is one beat of the time signature: a quarter in 4/4, a dotted quarter in 6/8. With no `@ time=` line the time is 4/4.
-- The tokens in a cell share the beat equally: `| C4 D4 |` is two eighths in 4/4. A plain cell has 1, 2, 4, 8, 16 or 32 slots; a dotted cell has 1, 3, 6, 12 or 24.
+- The tokens in a cell share the beat equally: `| C4 D4 |` is two eighths in 4/4. A plain cell has 1, 2, 4, 8, 16, 32 or 64 slots; a dotted cell has 1, 3, 6, 12, 24 or 48.
 - Pitches are absolute: `Bb2`, `C#5`. A chord is one token: `C4+E4+G4`.
 - `-` continues the note before it. The full run must be one written value; `check` tells you if not.
 - `~` before a pitch ties it to the same pitch before it. Across a barline a held note needs `~`, not `-`: `| ... C5 |` then `| ~C5 ... |`.

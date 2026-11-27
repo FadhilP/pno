@@ -66,9 +66,11 @@ pub fn check(score: &Score, parse_diags: &[Diag]) -> Vec<Diag> {
         for &staff in staves {
             let lane = Lane::Voice(staff, 1);
             let has = bar.lines.iter().any(|l| l.lane == lane);
-            let failed = parse_diags
-                .iter()
-                .any(|d| d.at.starts_with(&format!("{} {lane}", bar.label)));
+            let at = format!("{} {lane}", bar.label);
+            let failed = parse_diags.iter().any(|d| {
+                d.at.strip_prefix(&at)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+            });
             if !has && !failed {
                 diags.push(Diag::error(
                     bar.src,
@@ -114,13 +116,19 @@ fn note_refs(a: &Analysis, leaf: usize) -> Vec<NoteRef> {
 
 fn velocity_range(a: &Analysis, diags: &mut Vec<Diag>) {
     for (i, leaf) in a.leaves.iter().enumerate() {
-        let mains = leaf.event().map_or(0, |ev| {
-            ev.notes()
-                .iter()
-                .filter(|n| n.has(crate::model::PitchMark::Main))
-                .count()
+        let two_mains = leaf.event().is_some_and(|ev| {
+            let graces = ev.grace.iter().chain(&ev.after).flat_map(|g| &g.notes);
+            std::iter::once(ev.notes())
+                .chain(graces.map(|g| g.notes.as_slice()))
+                .any(|chord| {
+                    chord
+                        .iter()
+                        .filter(|n| n.has(crate::model::PitchMark::Main))
+                        .count()
+                        > 1
+                })
         });
-        if mains > 1 {
+        if two_mains {
             diags.push(Diag::error(
                 leaf.src,
                 a.location(leaf.bar, leaf.lane, leaf.start),
@@ -128,7 +136,7 @@ fn velocity_range(a: &Analysis, diags: &mut Vec<Diag>) {
             ));
         }
         for r in note_refs(a, i) {
-            let v = a.velocity(r).note;
+            let v = a.velocity(r);
             if (1.0..=127.0).contains(&v) || a.muted(r) {
                 continue;
             }

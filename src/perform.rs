@@ -95,6 +95,15 @@ pub struct Options {
     pub shaping: Shaping,
     pub bars: Option<std::ops::RangeInclusive<usize>>,
     pub tail: Tail,
+    pub timing: Timing,
+}
+
+// Notation: the tempo that MuseScore plays from the MusicXML export, the metronome marks and
+// the fermatas on notes and rests; not tempo words, breath marks, caesuras or barline fermatas.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Timing {
+    Performed,
+    Notation,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -218,7 +227,7 @@ fn pause_hold(mark: PhraseMark) -> Option<(f64, f64)> {
     }
 }
 
-fn ticks(f: Frac) -> f64 {
+pub(crate) fn ticks(f: Frac) -> f64 {
     f.num() as f64 * TICKS_PER_WHOLE / f.den() as f64
 }
 
@@ -271,7 +280,7 @@ pub fn perform(a: &Analysis, opts: &Options) -> Result<Performance, String> {
         Shaping::Off => None,
         Shaping::Phrases(amount) => Some(Arcs::new(a, &all, &by_bar, amount)),
     };
-    let full_tempo = tempo_map(a, &all, &by_bar, opts.humanize, arcs.as_ref());
+    let full_tempo = tempo_map(a, &all, &by_bar, opts, arcs.as_ref());
     let (order, from) = window(&all, opts.bars.as_ref())?;
     let tempo = full_tempo.shifted(from);
     let legato = slurred_leaves(a);
@@ -509,7 +518,7 @@ fn tempo_map(
     a: &Analysis,
     order: &[Instance],
     by_bar: &[Vec<usize>],
-    humanize: Humanize,
+    opts: &Options,
     arcs: Option<&Arcs>,
 ) -> TempoMap {
     let mut marks: Vec<(f64, f64)> = Vec::new();
@@ -534,7 +543,8 @@ fn tempo_map(
                     Tok::Text(t) => (Some(t.text.as_str()), t.ext),
                     _ => continue,
                 };
-                let Some(word) = text.and_then(tempo_word) else {
+                let words_play = opts.timing == Timing::Performed;
+                let Some(word) = text.and_then(tempo_word).filter(|_| words_play) else {
                     continue;
                 };
                 if let (TempoWord::First, Some(&(_, q))) = (word, marks.first()) {
@@ -547,7 +557,7 @@ fn tempo_map(
                 words.push((local(start), local(start) + ticks(len), word));
             }
         }
-        holds.extend(bar_holds(a, inst, &by_bar[inst.bar]));
+        holds.extend(bar_holds(a, inst, &by_bar[inst.bar], opts.timing));
     }
     marks.sort_by(|x, y| x.0.total_cmp(&y.0));
     let base = |t: f64| {
@@ -557,7 +567,7 @@ fn tempo_map(
             .last()
             .map_or(DEFAULT_QPM, |(_, q)| *q)
     };
-    let ramps = tempo_ramps(a, order, by_bar, &marks, words, humanize);
+    let ramps = tempo_ramps(a, order, by_bar, &marks, words, opts.humanize);
     let mut cuts: Vec<f64> = marks.iter().map(|m| m.0).collect();
     cuts.extend(holds.iter().flat_map(|h| [h.from, h.to]));
     for r in &ramps {
@@ -586,7 +596,7 @@ fn tempo_map(
     TempoMap { points, holds }
 }
 
-fn bar_holds(a: &Analysis, inst: &Instance, leaves: &[usize]) -> Vec<Hold> {
+fn bar_holds(a: &Analysis, inst: &Instance, leaves: &[usize], timing: Timing) -> Vec<Hold> {
     let bar = &a.score.bars[inst.bar];
     let local = |t: Frac| inst.start + ticks(t - bar.layout.lead);
     let mut holds = Vec::new();
@@ -604,6 +614,9 @@ fn bar_holds(a: &Analysis, inst: &Instance, leaves: &[usize]) -> Vec<Hold> {
                 stretch: FERMATA_STRETCH,
             });
         }
+        if timing == Timing::Notation {
+            continue;
+        }
         if let Some((len, stretch)) = a.pauses.get(&id).and_then(|m| pause_hold(*m)) {
             let to = local(leaf.end());
             holds.push(Hold {
@@ -617,7 +630,7 @@ fn bar_holds(a: &Analysis, inst: &Instance, leaves: &[usize]) -> Vec<Hold> {
         .attrs
         .iter()
         .any(|at| matches!(at, Attr::Barline { fermata: true, .. }));
-    if barline_fermata {
+    if barline_fermata && timing == Timing::Performed {
         let to = inst.start + ticks(bar.layout.length());
         holds.push(Hold {
             from: to - BARLINE_HOLD.0,
@@ -665,7 +678,7 @@ fn tempo_word(text: &str) -> Option<TempoWord> {
     if has("rit") || starts(&["ritard", "riten", "rall", "allarg", "slent"]) {
         return Some(TempoWord::Change(1.0 - (1.0 - RIT) * strength));
     }
-    if starts(&["accel", "string"]) {
+    if has("string") || starts(&["accel", "stringend"]) {
         return Some(TempoWord::Change(1.0 + (ACCEL - 1.0) * strength));
     }
     None
@@ -1404,6 +1417,19 @@ fn neighbor(p: Pitch, dir: i8, alter: Option<i8>, a: &Analysis, bar: usize) -> i
     .midi()
 }
 
+// A trill line of a `trl` lane plays each note of its voice under it as a trill, as MuseScore does.
+fn under_trill_line(a: &Analysis, id: usize) -> bool {
+    let leaf = &a.leaves[id];
+    let at = a.abs(leaf.bar, leaf.start);
+    a.trill_notes.iter().any(|(first, last)| {
+        let first = &a.leaves[first.leaf];
+        let last = &a.leaves[last.leaf];
+        let from = a.abs(first.bar, first.start);
+        let to = a.abs(last.bar, last.start + last.dur);
+        first.lane == leaf.lane && (from..to).contains(&at)
+    })
+}
+
 fn figure(marks: &[TokMark], p: Pitch, a: &Analysis, bar: usize) -> Option<Figure> {
     marks.iter().find_map(|m| match *m {
         TokMark::Ornament { kind, above, below } => {
@@ -1452,7 +1478,7 @@ fn raw_note(
         on: slot.on,
         end: slot.on + slot.len,
         key: n.pitch.midi(),
-        vel: a.velocity(r).note,
+        vel: a.velocity(r),
         lane: leaf.lane,
         tied: n.tied,
         tie_later: n.has(PitchMark::TieLater),
@@ -1522,16 +1548,26 @@ fn leaf_notes(
         };
         let first = if appoggiatura { on } else { on - n * each };
         for (gi, gn) in g.notes.iter().enumerate() {
-            let slot = Slot {
-                on: first + gi as f64 * each,
-                len: each,
-                downbeat: false,
-            };
+            let start = first + gi as f64 * each;
             for (ni, note) in gn.notes.iter().enumerate() {
                 let r = NoteRef {
                     leaf: id,
                     part: Part::Grace(gi),
                     note: ni,
+                };
+                // A grace note tied to a later note of its token holds its key until that note.
+                let end = match a.tie_starts.get(&r).filter(|to| to.leaf == id) {
+                    Some(NoteRef {
+                        part: Part::Grace(to),
+                        ..
+                    }) => first + *to as f64 * each,
+                    Some(_) => first + n * each,
+                    None => start + each,
+                };
+                let slot = Slot {
+                    on: start,
+                    len: end - start,
+                    downbeat: false,
                 };
                 out.extend(raw_note(a, r, note, &gn.marks, &slot, Touch::Legato));
             }
@@ -1552,6 +1588,12 @@ fn leaf_notes(
     });
     // An ornament on a chord is on its top note.
     let top = (0..ev.notes().len()).max_by_key(|&i| ev.notes()[i].pitch.midi());
+    let line_trill = [TokMark::Ornament {
+        kind: OrnamentKind::Trill,
+        above: None,
+        below: None,
+    }];
+    let trilled = under_trill_line(a, id);
     for (ni, note) in ev.notes().iter().enumerate() {
         let r = NoteRef {
             leaf: id,
@@ -1561,6 +1603,11 @@ fn leaf_notes(
         let Some(mut raw) = raw_note(a, r, note, &ev.marks, &main, touch) else {
             continue;
         };
+        if trilled {
+            raw.figure = raw
+                .figure
+                .or_else(|| figure(&line_trill, note.pitch, a, leaf.bar));
+        }
         let ornament = matches!(raw.figure, Some(Figure::Ornament { .. }));
         if ornament && Some(ni) != top {
             raw.figure = None;

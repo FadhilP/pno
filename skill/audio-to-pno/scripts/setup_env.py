@@ -1,20 +1,47 @@
 """Create the analysis environment outside the skill folder, and download the models."""
-import shutil, subprocess, sys, urllib.request, venv
+import hashlib, re, shutil, subprocess, sys, urllib.request, venv
 from pathlib import Path
 
 CACHE = Path.home() / '.cache' / 'audio-to-pno'
 ENV = CACHE / 'venv'
 PYTHON = ENV / ('Scripts/python.exe' if sys.platform == 'win32' else 'bin/python')
-CUDA = 'cu130'      # CUDA 13.0 builds also run on the newest cards (sm_120)
-MODELS = {
+# the CUDA builds of the pinned torch: (the driver CUDA version it needs, the newest card it has code for); cu126 has none for sm_100 and sm_120
+CUDA_BUILDS = {'cu130': ((13, 0), None), 'cu126': ((12, 6), (9, 0))}
+MODELS = {      # file: (URL, SHA-256)
     # piano_transcription_inference fetches this file with `wget`, which Windows does not have
     Path.home() / 'piano_transcription_inference_data' / 'note_F1=0.9677_pedal_F1=0.9186.pth':
-        'https://zenodo.org/record/4034264/files/CRNN_note_F1%3D0.9677_pedal_F1%3D0.9186.pth?download=1',
+        ('https://zenodo.org/record/4034264/files/CRNN_note_F1%3D0.9677_pedal_F1%3D0.9186.pth?download=1',
+         'c3fa9730725bf4a762f1c14bc80cd5986eacda01b026f5a4a2525cd607876141'),
     # beat_this puts it in the torch hub cache if a2p.py does not give it this file
-    CACHE / 'beat_this-final0.ckpt': 'https://cloud.cp.jku.at/public.php/dav/files/7ik4RrBKTS273gp/final0.ckpt',
+    CACHE / 'beat_this-final0.ckpt': ('https://cloud.cp.jku.at/public.php/dav/files/7ik4RrBKTS273gp/final0.ckpt',
+                                      '8c328b45f59d8dd3dff219253ff6a8d6482be57d0133a29140e2febbf8eb8331'),
     # the chord model of `roll` (BTC, MIT license), at a fixed commit
-    CACHE / 'btc_model_large_voca.pt': 'https://raw.githubusercontent.com/jayg996/BTC-ISMIR19/2682317be668032e6e4b269ded36adaa2ad57df0/test/btc_model_large_voca.pt',
+    CACHE / 'btc_model_large_voca.pt': ('https://raw.githubusercontent.com/jayg996/BTC-ISMIR19/2682317be668032e6e4b269ded36adaa2ad57df0/test/btc_model_large_voca.pt',
+                                        '1673d23f8f9a55ae7f9e8b80a51da616debb22675b8d8b67ea6ce0ef37b0ab51'),
 }
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for block in iter(lambda: f.read(1 << 20), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def torch_build(smi, cards):
+    """The first CUDA build that runs with the driver of the nvidia-smi output `smi` and the compute capabilities `cards`, else 'cpu'."""
+    m = re.search(r'CUDA (?:UMD )?Version: *(\d+)\.(\d+)', smi)
+    driver = (int(m[1]), int(m[2])) if m else (0, 0)
+    newest = max((tuple(map(int, c.split('.'))) for c in re.findall(r'\d+\.\d+', cards)), default=(99, 0))
+    for build, (needs, last_card) in CUDA_BUILDS.items():
+        has_code = last_card is None or newest <= last_card
+        if driver >= needs and has_code:
+            return build
+    print(f'the NVIDIA driver supports CUDA {f"{m[1]}.{m[2]}" if m else "(unknown)"}, and the pinned torch has no CUDA build for it and this card '
+          f'({", ".join(CUDA_BUILDS)}), so the CPU build is installed and the models run on the CPU')
+    return 'cpu'
+
 
 if not PYTHON.exists():
     venv.create(ENV, with_pip=True)
@@ -22,13 +49,18 @@ if not PYTHON.exists():
 subprocess.run([str(PYTHON), '-m', 'pip', 'install', '-q', '--upgrade', 'pip'], check=True)
 requirements = Path(__file__).resolve().parent.parent / 'requirements.txt'
 if shutil.which('nvidia-smi'):
-    # the CUDA build of the pinned torch: the models then run on the GPU (a2p.device); it satisfies the pin of requirements.txt
+    # the CUDA build of the pinned torch, or its CPU build for an older driver: with CUDA the models run on the GPU (a2p.device); it satisfies the pin of requirements.txt
     torch = next(line.strip() for line in requirements.read_text().splitlines() if line.startswith('torch=='))
-    subprocess.run([str(PYTHON), '-m', 'pip', 'install', '-q', f'{torch}+{CUDA}', '--index-url', f'https://download.pytorch.org/whl/{CUDA}'], check=True)
+    smi = lambda *options: subprocess.run(['nvidia-smi', *options], capture_output=True, text=True).stdout
+    build = torch_build(smi(), smi('--query-gpu=compute_cap', '--format=csv,noheader'))
+    subprocess.run([str(PYTHON), '-m', 'pip', 'install', '-q', f'{torch}+{build}', '--index-url', f'https://download.pytorch.org/whl/{build}'], check=True)
 subprocess.run([str(PYTHON), '-m', 'pip', 'install', '-q', '-r', str(requirements)], check=True)
-for target, url in MODELS.items():
+for target, (url, digest) in MODELS.items():
     if not target.exists():
         target.parent.mkdir(parents=True, exist_ok=True)
         part = target.with_suffix('.part')
         urllib.request.urlretrieve(url, part)
+        if sha256(part) != digest:
+            part.unlink()
+            sys.exit(f'{url} gave a file whose SHA-256 is not {digest}; it is deleted. Run setup_env.py again later')
         part.rename(target)

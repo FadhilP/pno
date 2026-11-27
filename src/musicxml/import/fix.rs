@@ -143,11 +143,16 @@ pub fn ties(b: &mut Built, rep: &mut Report) -> Result<(), String> {
                     let bar_after = prev_bars[at.bar] == Some(key.bar);
                     bar_after && src.end == bounds[key.bar].1 && at.start == bounds[at.bar].0
                 };
-                if let Some(next) = slots.get(si + 1).filter(|s| touches(s)) {
-                    if let Some(i) = holds(next) {
-                        matched.insert((next.0, next.1, i));
-                        continue;
-                    }
+                // After the bar before the voltas, each volta starts with a next token.
+                let next_ends: Vec<(TokKey, Part, usize)> = slots[si + 1..]
+                    .iter()
+                    .zip(&slots[si..])
+                    .filter(|(s, before)| s.0 != before.0 && touches(s))
+                    .filter_map(|(s, _)| holds(s).map(|i| (s.0, s.1, i)))
+                    .collect();
+                if !next_ends.is_empty() {
+                    matched.extend(next_ends);
+                    continue;
                 }
                 let end = src.end;
                 let other_ends: Vec<(TokKey, Part, usize)> = events
@@ -155,7 +160,7 @@ pub fn ties(b: &mut Built, rep: &mut Report) -> Result<(), String> {
                     .filter(|(ok, _)| {
                         let same_time = ok.lane != key.lane && ok.start == end && ok.bar == key.bar;
                         let next_bar = ok.lane != key.lane
-                            && ok.bar == key.bar + 1
+                            && prev_bars[ok.bar] == Some(key.bar)
                             && end == bounds[key.bar].1
                             && ok.start == bounds[ok.bar].0;
                         same_time || next_bar
@@ -524,7 +529,7 @@ pub fn mark_velocities(b: &mut Built, vel_lines: &[String], rep: &mut Report) {
     }
 }
 
-fn round2(v: f64) -> f64 {
+pub fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
@@ -590,17 +595,22 @@ fn velocity_offsets(b: &Built) -> Vec<(TokKey, Part, Vec<Option<f64>>)> {
             };
             let mut offs = Vec::new();
             for (i, t) in targets.iter().enumerate() {
-                if *t == 0.0 {
+                // Export plays a mark in effect at the table velocity of the note's bar (SPEC 3.5).
+                let t = match t.mark {
+                    Some((bar, m)) => {
+                        t.value + a.mark_velocity(leaf.bar, m) - a.mark_velocity(bar, m)
+                    }
+                    None => t.value,
+                };
+                if t == 0.0 {
                     offs.push(None);
                     continue;
                 }
-                let now = a
-                    .velocity(NoteRef {
-                        leaf: id,
-                        part,
-                        note: i,
-                    })
-                    .note;
+                let now = a.velocity(NoteRef {
+                    leaf: id,
+                    part,
+                    note: i,
+                });
                 offs.push(Some(round2(t - now)));
             }
             out.push((key, part, offs));

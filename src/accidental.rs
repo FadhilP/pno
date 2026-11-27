@@ -82,22 +82,24 @@ fn staff_bar(a: &Analysis, bar: usize, staff: Staff, out: &mut HashSet<NoteRef>)
         let k = items[i].0;
         let group: Vec<_> = items[i..].iter().take_while(|it| it.0 == k).collect();
         i += group.len();
-        let mut updates = Vec::new();
-        for (_, r, n, t) in &group {
-            // A tied or hidden note has no sign and does not change the alteration in effect.
-            if n.tied || n.hidden {
-                continue;
-            }
-            let pos = position(n, *t);
+        // A tied or hidden note has no sign and does not change the alteration in effect.
+        let signed: Vec<_> = group
+            .iter()
+            .filter(|(_, _, n, _)| !n.tied && !n.hidden)
+            .map(|(_, r, n, t)| (*r, *n, position(n, *t)))
+            .collect();
+        for &(r, n, pos) in &signed {
             let in_effect = state
                 .get(&pos)
                 .copied()
                 .unwrap_or_else(|| key_alter(key, n.pitch.step));
-            if n.pitch.alter != in_effect {
-                out.insert(*r);
+            let clash = signed
+                .iter()
+                .any(|&(_, other, p)| p == pos && other.pitch.alter != n.pitch.alter);
+            if n.pitch.alter != in_effect || clash {
+                out.insert(r);
             }
-            updates.push((pos, n.pitch.alter));
         }
-        state.extend(updates);
+        state.extend(signed.iter().map(|&(_, n, pos)| (pos, n.pitch.alter)));
     }
 }

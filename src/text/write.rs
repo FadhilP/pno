@@ -339,7 +339,7 @@ fn quote(s: &str) -> String {
     format!("\"{}\"", escape(s))
 }
 
-pub fn tok_text(lane: Lane, t: &Tok) -> String {
+fn tok_text(lane: Lane, t: &Tok) -> String {
     match t {
         Tok::Empty => "_".into(),
         Tok::Gap => "x".into(),
@@ -445,7 +445,7 @@ fn acc_text(a: i8) -> &'static str {
     }
 }
 
-pub fn tok_mark_text(m: &TokMark) -> String {
+fn tok_mark_text(m: &TokMark) -> String {
     let s = match m {
         TokMark::Art(a) => match a {
             Articulation::Staccato => "st",

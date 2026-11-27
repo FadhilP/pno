@@ -1,13 +1,16 @@
 use roxmltree::Node;
 
+use super::fix::round2;
 use super::report::{Report, Row};
 use crate::frac::{Frac, NoteValue};
 use crate::model::{
     AccDisplay, ArpKind, Articulation, Attr, BarStyle, BracketEnd, Break, Clef, Dyn, DynMark,
     DynText, GlissLine, Hairpin, Jump, Key, MetaField, Meter, Metronome, Mode, OrnamentKind,
-    Ottava, PedalStyle, PhraseMark, Pitch, PitchMark, Place, Sign, Staff, Tempo, TempoMark, Text,
-    TextFrame, TimeSymbol, TokMark, TupletLook,
+    Ottava, PedalStyle, PhraseMark, Pitch, PitchMark, Place, Sign, Staff, TEMPO_RANGE, Tempo,
+    TempoMark, Text, TextFrame, TimeSymbol, TokMark, TupletLook,
 };
+use crate::musicxml::MUSICXML_VELOCITY_BASE;
+use crate::perform::TICKS_PER_QUARTER;
 
 const POSITION_ATTRS: [&str; 12] = [
     "default-x",
@@ -332,6 +335,15 @@ impl Reader<'_> {
         stop(what, &self.measure)
     }
 
+    // A missing number is 1, as in MusicXML.
+    fn number_attr<T: std::str::FromStr + From<u8>>(&self, n: Node) -> Result<T, String> {
+        let Some(v) = n.attribute("number") else {
+            return Ok(T::from(1));
+        };
+        v.parse()
+            .map_err(|_| self.stop(&format!("the number `{v}` of <{}>", n.tag_name().name())))
+    }
+
     fn unknown(&self, n: Node, parent: &str) -> String {
         self.stop(&format!("<{}> in <{parent}>", n.tag_name().name()))
     }
@@ -503,6 +515,44 @@ fn same_numbers(a: &[&[u32]], b: &[Vec<u32>]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| sorted(x) == sorted(y))
 }
 
+// A tie chain from a pitch of the chord at `from` reaches the chord of `to` in its voice.
+fn tied_through(measures: &[SrcMeasure], from: (usize, usize), to: (usize, usize)) -> bool {
+    let first = &measures[from.0].notes[from.1];
+    let target = &measures[to.0].notes[to.1];
+    let same_chord = |a: &SrcNote, b: &SrcNote| {
+        a.voice == b.voice && a.start == b.start && a.grace.is_none() == b.grace.is_none()
+    };
+    let mut chord = measures[from.0]
+        .notes
+        .iter()
+        .filter(|n| same_chord(n, first));
+    chord.any(|start| {
+        let (mut mi, mut cur) = (from.0, start);
+        while cur.tie_start {
+            let mut end = cur.start + cur.dur;
+            if end == measures[mi].end {
+                mi += 1;
+                end = Frac::ZERO;
+            }
+            let next = measures.get(mi).and_then(|m| {
+                m.notes.iter().find(|n| {
+                    n.tie_stop
+                        && n.grace.is_none()
+                        && n.voice == cur.voice
+                        && n.head == cur.head
+                        && n.start == end
+                })
+            });
+            let Some(next) = next else { return false };
+            if mi == to.0 && same_chord(next, target) {
+                return true;
+            }
+            cur = next;
+        }
+        false
+    })
+}
+
 // A trill line that covers its note and the notes tied to it is `:trl` (SPEC 3.7). Each other one is
 // a span of the `trl` lane, from its first note to the end of the note that carries its stop, and
 // its first note keeps the trill sign.
@@ -520,14 +570,16 @@ fn trill_lines(measures: &mut [SrcMeasure]) -> Result<(), String> {
         std::collections::BTreeMap::new();
     let mut lane_lines = Vec::new();
     for (mi, m) in measures.iter().enumerate() {
-        for (ni, n) in m.notes.iter().enumerate() {
+        // In time order, as MusicXML gives the voices one after the other.
+        let mut order: Vec<usize> = (0..m.notes.len()).collect();
+        order.sort_by_key(|&ni| m.notes[ni].start);
+        for ni in order {
+            let n = &m.notes[ni];
             let starts = n.tok_marks.iter().any(is_line);
             if n.trill_stop {
                 match open.remove(&n.staff) {
                     Some(at) => {
-                        let first = &measures[at.0].notes[at.1];
-                        let tied_on = n.tie_stop && n.voice == first.voice && n.head == first.head;
-                        if at != (mi, ni) && !tied_on {
+                        if at != (mi, ni) && !tied_through(measures, at, (mi, ni)) {
                             lane_lines.push((at, (mi, ni)));
                         }
                     }
@@ -736,7 +788,6 @@ struct PartState {
 
 struct Cursor {
     pos: i64,
-    last_start: i64,
     end: Frac,
     // The exact end of the note before. After rounded tuplet notes the divisions, and the
     // <forward> and <backup> elements that MuseScore adds to correct them, can be off by up to
@@ -764,7 +815,6 @@ fn read_measure(r: &mut Reader, m: Node, state: &mut PartState) -> Result<SrcMea
     }
     let mut cur = Cursor {
         pos: 0,
-        last_start: 0,
         end: Frac::ZERO,
         exact_end: None,
         slack: 0,
@@ -845,9 +895,7 @@ fn read_measure(r: &mut Reader, m: Node, state: &mut PartState) -> Result<SrcMea
                 let Some(tempo) = e.attribute("tempo") else {
                     continue;
                 };
-                let bpm: f64 = tempo
-                    .parse()
-                    .map_err(|_| r.stop(&format!("the tempo `{tempo}`")))?;
+                let bpm = tempo_number(r, tempo)?;
                 out.dirs.push(SrcDir {
                     t: t(cur.pos),
                     staff: Staff::Upper,
@@ -1043,11 +1091,18 @@ fn time(r: &mut Reader, c: Node) -> Result<Meter, String> {
     let ([b], [bt]) = (beats.as_slice(), beat_type.as_slice()) else {
         return Err(r.stop("a time signature with more than one fraction"));
     };
-    let parts: Result<Vec<u32>, _> = b.split('+').map(str::parse).collect();
-    let parts = parts.map_err(|_| r.stop(&format!("the time signature {b}/{bt}")))?;
-    let beat_type: u32 = bt
+    let bad = || r.stop(&format!("the time signature {b}/{bt}"));
+    let parts: Option<Vec<u32>> = b
+        .split('+')
+        .map(|g| g.parse().ok().filter(|n| *n > 0))
+        .collect();
+    let beat_type = bt
         .parse()
-        .map_err(|_| r.stop(&format!("the time signature {b}/{bt}")))?;
+        .ok()
+        .filter(|t| matches!(t, 1 | 2 | 4 | 8 | 16 | 32));
+    let (Some(parts), Some(beat_type)) = (parts, beat_type) else {
+        return Err(bad());
+    };
     let meter = Meter {
         beats: parts,
         beat_type,
@@ -1223,8 +1278,8 @@ fn read_note(r: &mut Reader, e: Node, div: i64, cur: &mut Cursor) -> Result<SrcN
             let d: f64 = v.parse().map_err(|_| r.stop(&format!("{attr}=\"{v}\"")))?;
             let divisions = u32::try_from(div.max(1))
                 .map_err(|_| r.stop(&format!("{attr}=\"{v}\" with {div} divisions")))?;
-            let ticks = d * 480.0 / f64::from(divisions);
-            n.pitch_marks.push(mark((ticks * 100.0).round() / 100.0));
+            n.pitch_marks
+                .push(mark(round2(d * TICKS_PER_QUARTER / f64::from(divisions))));
         }
     }
     let mut dur_ticks = 0i64;
@@ -1331,6 +1386,9 @@ fn read_note(r: &mut Reader, e: Node, div: i64, cur: &mut Cursor) -> Result<SrcN
                     .map(|x| number(x, "normal-notes", &r.measure))
                     .transpose()?
                     .unwrap_or(1);
+                if actual == 0 || normal == 0 {
+                    return Err(r.stop(&format!("the time modification {actual}:{normal}")));
+                }
                 n.time_mod = Some((actual, normal));
                 let dotted = |x: Node, dot: &str| kids(x).filter(|k| k.has_tag_name(dot)).count();
                 let unit = child(c, "normal-type").map(|u| (text_of(u), dotted(c, "normal-dot")));
@@ -1371,7 +1429,7 @@ fn read_note(r: &mut Reader, e: Node, div: i64, cur: &mut Cursor) -> Result<SrcN
             "staff" => n.staff = staff_of(r, &text_of(c))?,
             "beam" => {
                 r.attrs(c, &["number", "repeater", "fan"])?;
-                let level: u8 = c.attribute("number").unwrap_or("1").parse().unwrap_or(1);
+                let level: u8 = r.number_attr(c)?;
                 let state = match text_of(c).as_str() {
                     "begin" => BeamState::Begin,
                     "continue" => BeamState::Continue,
@@ -1434,7 +1492,6 @@ fn read_note(r: &mut Reader, e: Node, div: i64, cur: &mut Cursor) -> Result<SrcN
             }
         };
         if !n.chord {
-            cur.last_start = cur.pos;
             cur.last_exact_start = n.start;
             let on_grid = n.start == Frac::new(cur.pos, whole);
             cur.pos += dur_ticks;
@@ -1473,6 +1530,9 @@ fn pitch(r: &Reader, c: Node) -> Result<Pitch, String> {
         .map(|o| number(o, "octave", &r.measure))
         .transpose()?
         .unwrap_or(4);
+    if !Pitch::OCTAVES.contains(&octave) {
+        return Err(r.stop(&format!("the octave {octave}")));
+    }
     Ok(Pitch {
         step: u8::try_from(step).expect("STEPS has seven entries"),
         alter,
@@ -1481,7 +1541,7 @@ fn pitch(r: &Reader, c: Node) -> Result<Pitch, String> {
 }
 
 pub fn velocity_of(pct: f64) -> f64 {
-    (pct * 0.9 * 100.0).round() / 100.0
+    round2(pct * MUSICXML_VELOCITY_BASE / 100.0)
 }
 
 fn notations(r: &mut Reader, n: Node, note: &mut SrcNote) -> Result<(), String> {
@@ -1513,7 +1573,7 @@ fn notations(r: &mut Reader, n: Node, note: &mut SrcNote) -> Result<(), String> 
                 if c.attribute("line-type").is_some_and(|l| l != "solid") {
                     return Err(r.stop("a dashed or dotted slur"));
                 }
-                let number: u32 = c.attribute("number").unwrap_or("1").parse().unwrap_or(1);
+                let number: u32 = r.number_attr(c)?;
                 let place = match (c.attribute("placement"), c.attribute("orientation")) {
                     (Some("above"), _) | (_, Some("over")) => Some(Place::Above),
                     (Some("below"), _) | (_, Some("under")) => Some(Place::Below),
@@ -1547,7 +1607,7 @@ fn notations(r: &mut Reader, n: Node, note: &mut SrcNote) -> Result<(), String> 
                 if c.attribute("bracket").is_some() {
                     r.rep.drop(Row::TupletBracket);
                 }
-                let number: u32 = c.attribute("number").unwrap_or("1").parse().unwrap_or(1);
+                let number: u32 = r.number_attr(c)?;
                 let look = match (c.attribute("show-number"), c.attribute("placement")) {
                     (Some("none"), _) => TupletLook::Hidden,
                     (_, Some("above")) => TupletLook::Up,
@@ -1657,7 +1717,7 @@ fn notations(r: &mut Reader, n: Node, note: &mut SrcNote) -> Result<(), String> 
             "non-arpeggiate" => return Err(r.stop("a bracket for chords that are not arpeggios")),
             "glissando" | "slide" => {
                 r.attrs(c, &["type", "number", "line-type"])?;
-                let number: u32 = c.attribute("number").unwrap_or("1").parse().unwrap_or(1);
+                let number: u32 = r.number_attr(c)?;
                 if c.attribute("type") == Some("stop") {
                     note.gliss_stops.push(number);
                     continue;
@@ -1852,9 +1912,8 @@ fn direction(
         }
         tempo_attr = s
             .attribute("tempo")
-            .map(str::parse::<f64>)
-            .transpose()
-            .map_err(|_| r.stop("a tempo value"))?;
+            .map(|v| tempo_number(r, v))
+            .transpose()?;
         dyn_attr = s
             .attribute("dynamics")
             .map(str::parse::<f64>)
@@ -1923,7 +1982,7 @@ fn direction(
                     if yes(x, "niente") {
                         return Err(r.stop("a hairpin with niente"));
                     }
-                    let number: u32 = x.attribute("number").unwrap_or("1").parse().unwrap_or(1);
+                    let number: u32 = r.number_attr(x)?;
                     let start = match x.attribute("type") {
                         Some("crescendo") => Some(Hairpin::Cresc),
                         Some("diminuendo") => Some(Hairpin::Dim),
@@ -1943,7 +2002,7 @@ fn direction(
                 }
                 "dashes" => {
                     r.attrs(x, &["type", "number", "dash-length", "space-length"])?;
-                    let number: u32 = x.attribute("number").unwrap_or("1").parse().unwrap_or(1);
+                    let number: u32 = r.number_attr(x)?;
                     match x.attribute("type") {
                         Some("start") => dashes_start = Some(number),
                         Some("stop") => out.dirs.push(SrcDir {
@@ -1987,7 +2046,7 @@ fn direction(
                         &["type", "size", "number", "dash-length", "space-length"],
                     )?;
                     let size = x.attribute("size").unwrap_or("8");
-                    let number: u32 = x.attribute("number").unwrap_or("1").parse().unwrap_or(1);
+                    let number: u32 = r.number_attr(x)?;
                     let start = match (x.attribute("type"), size) {
                         (Some("down"), "8") => Some(Ottava::Up8),
                         (Some("up"), "8") => Some(Ottava::Down8),
@@ -2140,7 +2199,7 @@ fn direction(
     if is_tempo {
         let mark = match (metronome, tempo_attr) {
             (Some((m, parens, true)), sound) => {
-                let value = tempo_value(&m);
+                let value = m.quarters_per_minute();
                 if sound.is_some_and(|s| (s - value).abs() > 0.01) {
                     r.rep.drop(Row::TempoSound);
                 }
@@ -2150,7 +2209,7 @@ fn direction(
                 })
             }
             (Some((m, _, false)), sound) => {
-                let value = tempo_value(&m);
+                let value = m.quarters_per_minute();
                 Some(match sound {
                     Some(s) if (s - value).abs() > 0.01 => TempoMark::Sound(s),
                     _ => TempoMark::hidden(m),
@@ -2220,10 +2279,7 @@ fn metronome_of(r: &Reader, x: Node) -> Result<Metronome, String> {
                 return Err(r.stop("a metronome mark with no number"));
             }
             "per-minute" => {
-                let v: f64 = text_of(k)
-                    .parse()
-                    .map_err(|_| r.stop(&format!("the tempo `{}`", text_of(k))))?;
-                bpm = Some(v);
+                bpm = Some(tempo_number(r, &text_of(k))?);
             }
             _ => return Err(r.stop("a metric modulation mark")),
         }
@@ -2239,19 +2295,18 @@ fn metronome_of(r: &Reader, x: Node) -> Result<Metronome, String> {
         }
     };
     let bpm = bpm.ok_or_else(|| r.stop("a metronome mark with no tempo"))?;
-    Ok(Metronome { unit, dotted, bpm })
+    let m = Metronome { unit, dotted, bpm };
+    if !TEMPO_RANGE.contains(&m.quarters_per_minute()) {
+        return Err(r.stop(&format!("the tempo `{bpm}`")));
+    }
+    Ok(m)
 }
 
-pub fn tempo_value(m: &Metronome) -> f64 {
-    let unit = match m.unit {
-        'w' => 4.0,
-        'h' => 2.0,
-        'e' => 0.5,
-        's' => 0.25,
-        _ => 1.0,
-    };
-    let dotted = if m.dotted { 1.5 } else { 1.0 };
-    m.bpm * unit * dotted
+fn tempo_number(r: &Reader, v: &str) -> Result<f64, String> {
+    v.parse::<f64>()
+        .ok()
+        .filter(|bpm| TEMPO_RANGE.contains(bpm))
+        .ok_or_else(|| r.stop(&format!("the tempo `{v}`")))
 }
 
 fn volta_numbers(s: &str) -> Option<Vec<u32>> {

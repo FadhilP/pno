@@ -149,7 +149,7 @@ pub fn prev_bar(score: &Score, b: usize) -> Option<usize> {
         return Some(p);
     }
     let mut first = p;
-    while first > 0 && volta(first - 1) == Some(theirs) {
+    while first > 0 && volta(first - 1).is_some() {
         first -= 1;
     }
     first.checked_sub(1)
@@ -428,17 +428,22 @@ impl<'a> Analysis<'a> {
             if ev.head == Head::BarRest {
                 continue;
             }
-            if NoteValue::of(leaf.written).is_none() {
-                let loc = self.location(leaf.bar, leaf.lane, leaf.start);
-                errs.push(Diag::error(
-                    leaf.src,
-                    loc,
-                    format!(
-                        "a `-` run of {} is not one note value. Split it with a tie: `~` and the pitch, or run `pno fmt --fix`",
-                        describe(leaf.written)
-                    ),
-                ));
+            if NoteValue::of(leaf.written).is_some() {
+                continue;
             }
+            let loc = self.location(leaf.bar, leaf.lane, leaf.start);
+            let msg = if leaf.written < NoteValue::shortest() {
+                format!(
+                    "a note of {} is shorter than a 256th, the shortest note value",
+                    describe(leaf.written)
+                )
+            } else {
+                format!(
+                    "a `-` run of {} is not one note value. Split it with a tie: `~` and the pitch, or run `pno fmt --fix`",
+                    describe(leaf.written)
+                )
+            };
+            errs.push(Diag::error(leaf.src, loc, msg));
         }
         self.diags.extend(errs);
     }
@@ -611,6 +616,32 @@ impl<'a> Analysis<'a> {
                     }
                     if n.has(PitchMark::TieLater) {
                         pending.insert(n.pitch, here);
+                    }
+                }
+                let Some(after) = &ev.after else { continue };
+                for (gi, gn) in after.notes.iter().enumerate() {
+                    let (before, before_part) = if gi == 0 {
+                        (ev.notes(), Part::Main)
+                    } else {
+                        (after.notes[gi - 1].notes.as_slice(), Part::After(gi - 1))
+                    };
+                    for (ni, n) in gn.notes.iter().enumerate() {
+                        let here = NoteRef {
+                            leaf: id,
+                            part: Part::After(gi),
+                            note: ni,
+                        };
+                        if n.tied {
+                            let src = Self::find_pitch(before, n.pitch).map(|x| NoteRef {
+                                leaf: id,
+                                part: before_part,
+                                note: x,
+                            });
+                            self.link(src, here, n, id, &mut errors);
+                        }
+                        if n.has(PitchMark::TieLater) {
+                            pending.insert(n.pitch, here);
+                        }
                     }
                 }
             }
@@ -857,7 +888,6 @@ impl<'a> Analysis<'a> {
             })
             .collect();
         for (staff, start, end) in lines {
-            let abs = |b: usize, t: Frac| self.bars[b].start + t;
             let notes_of = |lane: Lane| -> Vec<usize> {
                 self.lane_leaves
                     .get(&lane)
@@ -877,7 +907,7 @@ impl<'a> Analysis<'a> {
                 .flat_map(|&l| notes_of(l))
                 .filter(|&id| {
                     let leaf = &self.leaves[id];
-                    abs(leaf.bar, leaf.start) == abs(start.0, start.1)
+                    self.abs(leaf.bar, leaf.start) == self.abs(start.0, start.1)
                 })
                 .collect();
             let trilled = |id: &&usize| {
@@ -900,10 +930,10 @@ impl<'a> Analysis<'a> {
                 self.error(src, loc, "a trill line starts where its staff has no note");
                 continue;
             };
-            let to = abs(end.0, end.1);
+            let to = self.abs(end.0, end.1);
             let ends_there = |id: &usize| {
                 let leaf = &self.leaves[*id];
-                abs(leaf.bar, leaf.start + leaf.dur) == to
+                self.abs(leaf.bar, leaf.start + leaf.dur) == to
             };
             let own = self.leaves[first].lane;
             let last = std::iter::once(own)
@@ -914,7 +944,7 @@ impl<'a> Analysis<'a> {
                         .into_iter()
                         .take_while(|id| {
                             let leaf = &self.leaves[*id];
-                            abs(leaf.bar, leaf.start) < to
+                            self.abs(leaf.bar, leaf.start) < to
                         })
                         .last()
                 })
@@ -994,7 +1024,7 @@ impl<'a> Analysis<'a> {
         self.spans.sort_by_key(|s| (s.start.0, s.start.1));
     }
 
-    pub fn pedal_lines(&self) -> Vec<Option<(&'a [El], usize)>> {
+    fn pedal_lines(&self) -> Vec<Option<(&'a [El], usize)>> {
         let mut rule: Option<(&'a [El], usize)> = None;
         let mut out = Vec::new();
         for (b, bar) in self.score.bars.iter().enumerate() {
@@ -1025,7 +1055,9 @@ impl<'a> Analysis<'a> {
         let lines = self.pedal_lines();
         let mut carried: Option<usize> = None;
         for (b, line) in lines.iter().enumerate() {
-            let items = line.map(|(els, _)| flatten(els)).unwrap_or_default();
+            let mut items = line.map(|(els, _)| flatten(els)).unwrap_or_default();
+            // An `x` is outside the time of the bar: a held pedal goes on across it.
+            items.retain(|(_, _, tok)| **tok != Tok::Gap);
             let mut from_prev = carried.take();
             let mut held_until: Option<Frac> = None;
             for (i, (start, end, tok)) in items.iter().enumerate() {
@@ -1211,7 +1243,7 @@ impl<'a> Analysis<'a> {
                 .is_some_and(|n| n.has(crate::model::PitchMark::Mute))
     }
 
-    pub fn velocity(&self, r: NoteRef) -> Velocity {
+    pub fn velocity(&self, r: NoteRef) -> f64 {
         let leaf = &self.leaves[r.leaf];
         let level = self.level_at(Self::home_staff(leaf.lane), leaf.bar, leaf.start);
         let lane = self.bars[leaf.bar]
@@ -1240,10 +1272,7 @@ impl<'a> Analysis<'a> {
         });
         let note = self.notes_of(r).and_then(Note::vel);
         let sum = level + lane + self.voicing(r) + token.unwrap_or(0.0) + note.unwrap_or(0.0);
-        Velocity {
-            mark: level,
-            note: if self.muted(r) { 0.0 } else { sum },
-        }
+        if self.muted(r) { 0.0 } else { sum }
     }
 
     fn chord_of(&self, r: NoteRef) -> Option<&'a [Note]> {
@@ -1325,12 +1354,6 @@ enum Player {
 enum LevelFrom {
     Mark(crate::model::DynMark),
     Text(f64),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Velocity {
-    pub mark: f64,
-    pub note: f64,
 }
 
 fn vel_of(m: &crate::model::TokMark) -> Option<f64> {

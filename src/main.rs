@@ -8,6 +8,7 @@ mod diag;
 mod edit;
 mod fmt;
 mod frac;
+mod inspect;
 mod midi;
 mod model;
 mod musicxml;
@@ -91,6 +92,8 @@ enum Cmd {
         #[arg(long)]
         velocity: bool,
     },
+    /// Print the bars, the notes and the pedal events of the score, and the notes and the seconds of its MuseScore audio, as JSON for programs
+    Inspect { file: PathBuf },
     /// Print the chord of each beat, dissonances between the hands, and repeated bars
     Analyze {
         file: PathBuf,
@@ -174,6 +177,7 @@ enum BarsOp {
     /// Copy a bar range to the place before a bar, or to the end with `end`
     Copy {
         file: PathBuf,
+        /// Bar range, for example 9-10
         bars: String,
         before: String,
     },
@@ -212,14 +216,16 @@ fn main() -> ExitCode {
     }
 }
 
-fn load(file: &Path) -> Result<(Score, Vec<Diag>), Failure> {
-    let src = std::fs::read_to_string(file)
-        .map_err(|e| usage(format!("cannot read {}: {e}", file.display())))?;
-    let parsed = text::parse::parse(&src);
-    Ok((parsed.score, parsed.diags))
+fn read_source(file: &Path) -> Result<String, Failure> {
+    std::fs::read_to_string(file).map_err(|e| usage(format!("cannot read {}: {e}", file.display())))
 }
 
 fn bar_range(score: &Score, spec: &str) -> Result<RangeInclusive<usize>, Failure> {
+    if spec.contains(',') {
+        return Err(usage(format!(
+            "{spec} is a list; this command takes one bar range, for example 9-14"
+        )));
+    }
     let (from, to) = spec.split_once('-').unwrap_or((spec, spec));
     let find = |label: &str| {
         score
@@ -267,10 +273,9 @@ fn bar_place(score: &Score, label: &str) -> Result<usize, Failure> {
     bar_range(score, label).map(|r| *r.start())
 }
 
-fn editable(file: &Path) -> Result<Score, Failure> {
-    let score = checked(file)?;
-    let src = std::fs::read_to_string(file)
-        .map_err(|e| usage(format!("cannot read {}: {e}", file.display())))?;
+fn editable(file: &Path) -> Result<(Score, String), Failure> {
+    let src = read_source(file)?;
+    let score = checked_source(&src)?;
     let canonical =
         fmt::format(score.clone(), fmt::Fix::No).map_err(|e| Failure { code: 1, msg: e })?;
     if canonical != src {
@@ -279,10 +284,10 @@ fn editable(file: &Path) -> Result<Score, Failure> {
             msg: format!("{} is not formatted; run `pno fmt` first", file.display()),
         });
     }
-    Ok(score)
+    Ok((score, src))
 }
 
-fn save(file: &Path, score: Score) -> Result<(), Failure> {
+fn save(file: &Path, score: Score) -> Result<String, Failure> {
     let text = fmt::format(score, fmt::Fix::Yes).map_err(|e| Failure { code: 1, msg: e })?;
     let parsed = text::parse::parse(&text);
     let errors: Vec<Diag> = check::check(&parsed.score, &parsed.diags)
@@ -300,10 +305,10 @@ fn save(file: &Path, score: Score) -> Result<(), Failure> {
             ),
         });
     }
-    std::fs::write(file, text)
+    std::fs::write(file, &text)
         .map_err(|e| usage(format!("cannot write {}: {e}", file.display())))?;
     println!("wrote {}", file.display());
-    Ok(())
+    Ok(text)
 }
 
 fn spec(section: Option<&str>) -> Result<(), Failure> {
@@ -363,8 +368,13 @@ fn print_diags(diags: &[Diag]) -> usize {
 }
 
 fn checked(file: &Path) -> Result<Score, Failure> {
-    let (score, parse_diags) = load(file)?;
-    let diags = check::check(&score, &parse_diags);
+    checked_source(&read_source(file)?)
+}
+
+fn checked_source(src: &str) -> Result<Score, Failure> {
+    let parsed = text::parse::parse(src);
+    let score = parsed.score;
+    let diags = check::check(&score, &parsed.diags);
     let errors: Vec<Diag> = diags
         .into_iter()
         .filter(|d| d.severity == Severity::Error)
@@ -551,14 +561,14 @@ fn read_musicxml(file: &Path) -> Result<String, Failure> {
 fn run(cmd: Cmd) -> Result<(), Failure> {
     match cmd {
         Cmd::Check { file, bars } => {
-            let (score, parse_diags) = load(&file)?;
-            let diags = check::check(&score, &parse_diags);
+            let parsed = text::parse::parse(&read_source(&file)?);
+            let score = parsed.score;
+            let diags = check::check(&score, &parsed.diags);
             let ranges = bars.map(|b| bar_ranges(&score, &b)).transpose()?;
             report_check(&score, diags, ranges.as_deref())
         }
         Cmd::Fmt { file, fix, check } => {
-            let src = std::fs::read_to_string(&file)
-                .map_err(|e| usage(format!("cannot read {}: {e}", file.display())))?;
+            let src = read_source(&file)?;
             let parsed = text::parse::parse(&src);
             if !parsed.diags.is_empty() {
                 print_diags(&parsed.diags);
@@ -615,6 +625,20 @@ fn run(cmd: Cmd) -> Result<(), Failure> {
             print!("{}", analyze::sound(&a, &bars, notes, velocities));
             Ok(())
         }
+        Cmd::Inspect { file } => {
+            let score = checked(&file)?;
+            let a = analysis::Analysis::new(&score);
+            let opts = perform::Options {
+                humanize: perform::Humanize::Off,
+                shaping: perform::Shaping::Off,
+                bars: None,
+                tail: perform::Tail::None,
+                timing: perform::Timing::Notation,
+            };
+            let p = perform::perform(&a, &opts).map_err(|msg| Failure { code: 1, msg })?;
+            println!("{}", inspect::inspect(&a, &p));
+            Ok(())
+        }
         Cmd::Analyze { file, bars, all } => {
             let score = checked(&file)?;
             let bars = bar_list(&score, bars.as_deref())?;
@@ -624,7 +648,9 @@ fn run(cmd: Cmd) -> Result<(), Failure> {
                 analyze::Dissonances::Strong
             };
             let a = analysis::Analysis::new(&score);
-            print!("{}", analyze::analyze(&a, &bars, which));
+            let text =
+                analyze::analyze(&a, &bars, which).map_err(|e| Failure { code: 1, msg: e })?;
+            print!("{text}");
             Ok(())
         }
         Cmd::Bars { op } => edit_bars(op),
@@ -633,12 +659,12 @@ fn run(cmd: Cmd) -> Result<(), Failure> {
             semitones,
             bars,
         } => {
-            let mut score = editable(&file)?;
+            let (mut score, _) = editable(&file)?;
             let range = bars.map(|b| bar_range(&score, &b)).transpose()?;
             let n = edit::transpose(&mut score, semitones, range.as_ref())
                 .map_err(|msg| Failure { code: 1, msg })?;
             println!("transposed {n} notes");
-            save(&file, score)
+            save(&file, score).map(drop)
         }
         Cmd::Set { file, lines } => set(&file, &lines),
         Cmd::Phrase { file } => mark_phrases(&file),
@@ -723,6 +749,7 @@ fn export(args: ExportArgs) -> Result<(), Failure> {
             shaping,
             bars: bars.clone(),
             tail,
+            timing: perform::Timing::Performed,
         };
         perform::perform(&a, &opts).map_err(|msg| Failure { code: 1, msg })
     };
@@ -843,13 +870,13 @@ fn edit_bars(op: BarsOp) -> Result<(), Failure> {
             before,
             count,
         } => {
-            let mut score = editable(&file)?;
+            let (mut score, _) = editable(&file)?;
             let at = bar_place(&score, &before)?;
             edit::insert(&mut score, at, count).map_err(fail)?;
             (file, score)
         }
         BarsOp::Delete { file, bars } => {
-            let mut score = editable(&file)?;
+            let (mut score, _) = editable(&file)?;
             let range = bar_range(&score, &bars)?;
             for note in edit::delete(&mut score, range) {
                 println!("removed {note}");
@@ -857,20 +884,18 @@ fn edit_bars(op: BarsOp) -> Result<(), Failure> {
             (file, score)
         }
         BarsOp::Copy { file, bars, before } => {
-            let mut score = editable(&file)?;
+            let (mut score, _) = editable(&file)?;
             let range = bar_range(&score, &bars)?;
             let at = bar_place(&score, &before)?;
             edit::copy(&mut score, range, at).map_err(fail)?;
             (file, score)
         }
     };
-    save(&file, score)
+    save(&file, score).map(drop)
 }
 
 fn set(file: &Path, lines: &[String]) -> Result<(), Failure> {
-    let score = editable(file)?;
-    let old = std::fs::read_to_string(file)
-        .map_err(|e| usage(format!("cannot read {}: {e}", file.display())))?;
+    let (score, old) = editable(file)?;
     let labels: Vec<&str> = score.bars.iter().map(|b| b.label.as_str()).collect();
     let text = edit::set_lines(&old, &labels, lines).map_err(usage)?;
     let parsed = text::parse::parse(&text);
@@ -884,15 +909,13 @@ fn set(file: &Path, lines: &[String]) -> Result<(), Failure> {
             ),
         });
     }
-    save(file, parsed.score)?;
-    let new = std::fs::read_to_string(file)
-        .map_err(|e| usage(format!("cannot read {}: {e}", file.display())))?;
+    let new = save(file, parsed.score)?;
     print_changed_lines(&old, &new);
     Ok(())
 }
 
 fn mark_phrases(file: &Path) -> Result<(), Failure> {
-    let mut score = editable(file)?;
+    let (mut score, _) = editable(file)?;
     let found = edit::add_phrases(&mut score).map_err(|msg| Failure { code: 1, msg })?;
     for p in &found {
         let bar = &score.bars[p.bar];
@@ -905,5 +928,5 @@ fn mark_phrases(file: &Path) -> Result<(), Failure> {
         );
     }
     println!("marked {} phrases", found.len());
-    save(file, score)
+    save(file, score).map(drop)
 }

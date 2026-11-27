@@ -1,6 +1,6 @@
 # pno format specification
 
-Version 1. Section numbers follow the implementation plan.
+Version 1. `pno spec` lists the sections, and `pno spec 3.7` prints one.
 
 ## 3.1 Example
 
@@ -57,7 +57,7 @@ The tests use bars 0 to 16 of the same transcription: `tests/fixtures/tristesse.
 | Slot count | 1, 2, 4, 8, 16, 32 or 64 in a plain cell; 1, 3, 6, 12, 24 or 48 in a dotted cell (section 3.6). Other counts are an error unless a tuplet mark is present. |
 | Pitch | Letter, accidentals, octave: `Bb2`, `C#5`, `F##3`. Always absolute. |
 | Chord | One token, pitches joined with `+`: `C4+E4+G4`. |
-| `-` | Continues the same written note. The full run must be one written value, for example a dotted quarter (section 3.6). If not, `check` gives an error, so the writer must put the tie at the correct place. `pno fmt --fix` does this split by the standard rule. |
+| `-` | Continues the same written note. The full run must be one written value from a 256th to a breve, with its dots, for example a dotted quarter (section 3.6). If not, `check` gives an error, so the writer must put the tie at the correct place. `pno fmt --fix` does this split by the standard rule. |
 | `~` | Prefix on one pitch: this pitch starts a new written note that is tied to the same pitch before it. See "Ties" below. |
 | `r` | Rest. `-` extends it to a longer written rest. |
 | `R` | A rest for the full bar, as the only cell of its line (section 3.6). |
@@ -170,7 +170,8 @@ A tuplet group is permitted in each grid lane, for a mark that starts or ends in
   - A note that ends a tie has no sign and does not change the alteration in effect.
   - A cross-staff note counts on the staff of its lane.
   - Below an ottava line, the position is that of the written octave.
-  - Two notes on one position at the same time have one sign.
+  - Each note at one time is checked against the alteration in effect before that time, so two voices with the same altered note both have a sign.
+  - Notes at one time on one position with different alterations all have a sign, the natural too: `F#4` and `F4` at one time in C major give a sharp and a natural.
 
 ## 3.5 Playback data
 
@@ -200,11 +201,11 @@ The velocity of a note is the sum of four levels:
 
 - **Range of a voice offset:** `@ vel.rh=+10` in the header applies to the full piece. With a bar number it applies from that bar. `vel.rh2=0` ends an offset.
 - **One form:** `:v` when all pitches of the token have the same offset (also for one note), `^v` if not. Never write the two on one token. A note offset of 0 is not written.
-- **Voicing:** the main note of a chord is the pitch with `^m` (`E4+G4^m+C5`), else the top pitch in an upper-staff lane and the bottom pitch in a lower-staff lane. The other pitches of the chord get the voicing offset of the lane, and a pitch an octave or more from the main note with the same name gets half of it. A note alone has no voicing offset. A chord has one `^m` at most; it is an error on two pitches. Range and end as for `vel.rh=`.
+- **Voicing:** the main note of a chord is the pitch with `^m` (`E4+G4^m+C5`), else the top pitch in an upper-staff lane and the bottom pitch in a lower-staff lane. The other pitches of the chord get the voicing offset of the lane, and a pitch an octave or more from the main note with the same name gets half of it. A note alone has no voicing offset. A chord has one `^m` at most, also a chord of grace notes; it is an error on two pitches. Range and end as for `vel.rh=`.
 - **Silent note:** `:v0` or `^v0`, with no sign, is the only absolute value: the note is drawn and does not sound (MusicXML `dynamics="0"`). Levels and offsets do not apply to it.
 - **Unit:** MIDI velocity. A sum that is not in the range 1 to 127 is an error (a `v0` note has no sum).
 
-**MusicXML:**
+### Velocity in MusicXML
 
 - **Conversion:** MusicXML stores a percentage of velocity 90, so `dynamics="35.56"` is velocity 32. The conversion is exact in both directions for each whole velocity. A source value that is not a whole velocity gives an offset with decimals.
 - **What the export writes:** the velocity of each dynamic mark, and the velocity of a note only when its sum differs from the level of the mark in effect. It writes the `<miscellaneous>` field only when the file has `vel.` or `voicing.` lines.
@@ -301,6 +302,7 @@ The `phrase` lane gives the phrases that `pno export --phrase` shapes: `5 phrase
 | `^gl`, `^sl` | A glissando from this pitch to the next chord of the lane: `^gl` is a wavy line, `^sl` a straight line. `^glt` and `^slt` add the text "gliss.". One glissando ends on the outer pitch of that chord in its direction: the top pitch when it goes up, the bottom pitch when it goes down. Several glissandi on one chord end on a chord with one pitch for each, from low to high. |
 | `^v`, `^a`, `^r` | Playback data (section 3.5). The velocity offset of a full token is `:v`. |
 | `^m` | The main note of the chord for the voicing offset (section 3.5). |
+| Marks with one value | A pitch takes `^v`, `^a`, `^r`, and `^tu` or `^td`, once at most. |
 
 ### Marks on the full token (`:`)
 
@@ -313,6 +315,8 @@ The `phrase` lane gives the phrases that `pno export --phrase` shapes: `5 phrase
 | Arpeggio | `:arp`, `:arpu` with an up arrow, `:arpd` with a down arrow. `:arp2` on the tokens of the two staves is one arpeggio line across both staves. `:arp` marks at one time in two lanes of one staff are one line. |
 | Note size | `:small` (section 3.4). |
 | Tremolo on one note | `:trem1`, `:trem2`, `:trem3`: the number of strokes. |
+| Marks with one value | A token takes `:v`, `:up` or `:down`, and `:su` or `:sd`, once at most. |
+| Marks on a rest | `r` and `R` take only `:ferm`, `:fermi`, `:small`, `:bb`, `:be`, `:b1`, `:su` and `:sd`. A rest has no grace notes. |
 
 ### Groups and spans in a voice lane
 
@@ -321,36 +325,54 @@ The `phrase` lane gives the phrases that `pno export --phrase` shapes: `5 phrase
 | Slur | `(` after the first token and `)` after the last token. Slurs in one lane pair by nesting. A token can end one slur and start the next: `A5)(`. A token can start two slurs: `C5((`. Only a second or later `(` on a token can have a direction (`((u`, `((1d`); the first takes `:su` or `:sd` (section 3.4). A slur can start or end on a grace note: `{/D5(}C5)`. |
 | Slur with a number | `(1` and `)1` name a slur. Use a number only for two slurs that overlap with no nesting, or for a slur that ends in a different lane. A number is unique among the slurs that are open at that time. A slur that ends at a time is not open for a slur that starts at that time. |
 | Grace notes | A group with no slot, directly before its main note: `{D5,E5}F5`. `/` gives the slash: `{/D5}F5`. A grace note can be a chord: `{D5+F5}G5`. A group directly after a note is an after-grace: `D5{C5,D5}`. A grace note takes each pitch mark and each `:` mark of a normal note. The export writes an after-grace with `steal-time-previous`. The import writes an after-grace for that attribute, or when no note follows in the bar. |
-| Value of a grace note | An eighth for one grace note and a sixteenth for more than one. A different value is a mark on that grace note: `{D5:4}F5` (a quarter), `:2`, `:8`, `:16`, `:32`, `:64`. |
+| Value of a grace note | An eighth for one grace note and a sixteenth for more than one. A different value is a mark on that grace note: `{D5:4}F5` (a quarter), `:2`, `:8`, `:16`, `:32`, `:64`. Only a grace note takes these marks. |
 | Tremolo between two notes | A bracket group with `t` and the number of strokes: `t3[C5+E5 G5+C6]`. As for a tuplet, the group takes one slot, or full cells with a bar sign inside. Each of the two notes is written with the value of the full group. For a group of more than two cells, `-` fills the slots and each note has half of them: `t3[C3 \| - \| G3 \| -]`. |
 
 ### Tokens of the other lanes
 
 | Lane | Tokens |
 |---|---|
-| `rh.dyn`, `lh.dyn` | The standard dynamic marks: `pppp` to `ffff`, `mp`, `mf`, `sf`, `sfz`, `sffz`, `sfp`, `fp`, `fz`, `rf`, `rfz`. A mark can have a text before or after it: `p"dolce"`, `"più"f`. A text with no standard mark is a dynamic text (MusicXML `<other-dynamics>`): `"cresc."`, `"sempre pp"=33`. `=33` sets the level to velocity 33 from this slot, for the two staves, never for one moment only. With no `=`, the text changes no level. The text is not read: `"p"=70` is a text. Write a text about loudness in the `dyn` lane and each other text in the `txt` lane. |
+| `rh.dyn`, `lh.dyn` | The standard dynamic marks: `pppp` to `ffff`, `mp`, `mf`, `sf`, `sfz`, `sffz`, `sfp`, `fp`, `fz`, `rf`, `rfz`. A mark can have a text before or after it: `p"dolce"`, `"più"f`. A text alone is a dynamic text (below). |
 | `rh.hp`, `lh.hp` | `<` crescendo, `>` diminuendo, `-` while the hairpin continues. |
 | `rh.txt`, `lh.txt` | A text in quotes. `:box` after it draws a frame around the text (`"4":box`); `:mark` makes it a rehearsal mark (`"A":mark`). |
-| `tempo` | `q=66` is a metronome mark; the note letters are `w`, `h`, `q`, `e`, `s`, and a dot makes the value dotted (`q.=44`). `"Andante"` is a text. `"Andante"q=72` shows the text and the mark. `"Andante"=72` shows only the text and plays 72 quarter notes per minute. `=72` shows nothing and changes the playback tempo. `_e=110` shows nothing and plays 110 eighth notes per minute; `=72` is the short form of `_q=72`. Parentheses show the mark in parentheses: `"Andante"(q=72)`. |
+| `tempo` | Metronome marks and tempo texts (below). |
 | `rh.clef`, `lh.clef` | `treble`, `bass`, `alto`, `tenor`, in the slot where the clef starts. `treble8va`, `treble8vb`, `bass8va` and `bass8vb` are the clefs with a small 8 above or below; the pitches stay the pitches that sound. With no token, `rh` starts with `treble` and `lh` with `bass`. A clef applies until the next clef token of that staff. |
 | `rh.8va`, `lh.8va` | `8va`, `8vb`, `15ma`, `15mb` at the start, `-` while the line continues. Pitches are always the sounding pitches: an ottava line changes only how the notes are drawn. |
-| `rh.trl`, `lh.trl` | `tr` where the wavy line starts, `-` while it continues. A note of that staff starts at `tr`; its trill sign is `:tr` on that note. The line ends at the end of its last `-`: the export puts its end on a note of that staff that ends there, in the lane of its first note if one does. |
+| `rh.trl`, `lh.trl` | `tr` where the wavy line starts, `-` while it continues. A note of that staff starts at `tr`; its trill sign is `:tr` on that note. The line ends at the end of its last `-`: the export puts its end on a note of that staff that ends there, in the lane of its first note if one does. Playback trills each note of the lane of its first note under the line, as MuseScore does. |
 
 - **Texts:** in each text, `\"` is a quote sign and `\n` is a line break. A bar sign in quotes is text.
 - **Extension lines:** in the `txt` and `tempo` lanes, a `-` run after a text is its dashed extension line: `"cresc." - -`, `"rit." - -`.
 - **Pedal tokens:** section 3.3.
 
+**Dynamic texts.** A text with no standard mark in a `dyn` lane is a dynamic text (MusicXML `<other-dynamics>`): `"cresc."`, `"sempre pp"=33`.
+
+- `=33` sets the level to velocity 33 from this slot, for the two staves, never for one moment only. With no `=`, the text changes no level.
+- The text is not read: `"p"=70` is a text.
+- Write a text about loudness in the `dyn` lane and each other text in the `txt` lane.
+
+**Tempo tokens.** The note letters are `w`, `h`, `q`, `e`, `s`, and a dot makes the value dotted (`q.=44`). A tempo is 1 to 10000 quarter notes per minute.
+
+| Token | Shows | Plays |
+|---|---|---|
+| `q=66` | The metronome mark | 66 quarter notes per minute |
+| `"Andante"` | The text | – |
+| `"Andante"q=72` | The text and the mark | 72 |
+| `"Andante"(q=72)` | The text and the mark in parentheses | 72 |
+| `"Andante"=72` | Only the text | 72 quarter notes per minute |
+| `=72` (short for `_q=72`) | Nothing | 72 |
+| `_e=110` | Nothing | 110 eighth notes per minute |
+
 ### Spans across a barline
 
-In the lanes `ped`, `hp`, `txt`, `tempo`, `8va` and `trl`, a `-` in the first slot of a bar continues the span of the bar before it. In a voice lane this is an error: a note that crosses a barline uses `~` (section 3.2).
+In the lanes `ped`, `hp`, `txt`, `tempo`, `8va` and `trl`, a `-` in the first slot of a bar (after its `x` slots, if any) continues the span of the bar before it. In a voice lane this is an error: a note that crosses a barline uses `~` (section 3.2).
 
 ## 3.8 Structure and header
 
-Header lines have no bar number and one attribute each. A bar can have one `@` line with one or more attributes: `11 @ repeat=end volta=1`.
+Header lines have no bar number and one attribute each. A bar `@` line has one or more attributes: `11 @ repeat=end volta=1`. Several `@` lines of one bar join into one.
 
 | Attribute | Values and meaning |
 |---|---|
-| `format=` | `1`. The first line of each file. |
+| `format=` | `1`. Each file has it in the header, before the first bar; `pno fmt` writes it first. |
 | `title=`, `subtitle=`, `composer=`, `arranger=`, `lyricist=`, `copyright=` | A text in quotes. Header only. |
 | `key=` | `F` (major), `Dm` (minor). When the source gives no mode: the number of signs, `1b`, `2#` or `0`. Applies from its bar. |
 | `time=` | Section 3.6. Applies from its bar. |
@@ -364,8 +386,8 @@ Header lines have no bar number and one attribute each. A bar can have one `@` l
 | `pedal-style=` | `line` or `sign`. Header only. |
 | `staves=` | `1`: the score has only the upper staff, so it has no `lh` lanes; the `ped` lane is below that staff. With no `staves=`, a score has two staves. Header only. |
 | `vel.p=`, `vel.mf=` and so on | The velocity of that dynamic mark (section 3.5). Header, or from its bar. |
-| `vel.rh=`, `vel.rh2=`, `vel.lh=` and so on | The velocity offset of that voice lane, with a sign (section 3.5). From its bar. |
-| `voicing.rh=`, `voicing.lh=` and so on | The offset of the chord notes but the main note in that voice lane, with a sign (section 3.5). From its bar. |
+| `vel.rh=`, `vel.rh2=`, `vel.lh=` and so on | The velocity offset of that voice lane, with a sign (section 3.5). Header, or from its bar. |
+| `voicing.rh=`, `voicing.lh=` and so on | The offset of the chord notes but the main note in that voice lane, with a sign (section 3.5). Header, or from its bar. |
 | `program=`, `volume=`, `pan=` | Playback (section 3.5). Header only. |
 
 ### Header texts from MusicXML

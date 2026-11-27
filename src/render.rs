@@ -127,7 +127,9 @@ pub fn convert_all(input: &Path, outputs: &[PathBuf], args: &[&str]) -> Result<(
     let job_path = input.with_extension("json");
     std::fs::write(&job_path, job)
         .map_err(|e| format!("cannot write {}: {e}", job_path.display()))?;
-    run(args, &[OsStr::new("-j"), job_path.as_os_str()])?;
+    let result = run(args, &[OsStr::new("-j"), job_path.as_os_str()]);
+    let _ = std::fs::remove_file(&job_path);
+    result?;
     match outputs
         .iter()
         .find(|p| !p.is_file() && pages(p).next().is_none())

@@ -510,6 +510,21 @@ pub enum TokMark {
     GraceValue(u32),
 }
 
+impl TokMark {
+    pub fn on_rest(self) -> bool {
+        matches!(
+            self,
+            TokMark::Fermata { .. }
+                | TokMark::Small
+                | TokMark::BeamBegin
+                | TokMark::BeamEnd
+                | TokMark::BeamBreak
+                | TokMark::SlurUp
+                | TokMark::SlurDown
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Slurs {
     pub ends: Vec<Option<u32>>,
@@ -663,6 +678,9 @@ pub struct Metronome {
     pub dotted: bool,
     pub bpm: f64,
 }
+
+// Quarter notes per minute. Near 0 or very large, the time of a note overflows to infinity.
+pub const TEMPO_RANGE: std::ops::RangeInclusive<f64> = 1.0..=10_000.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TempoMark {

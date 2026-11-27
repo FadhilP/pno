@@ -35,6 +35,99 @@ fn sound_shows_held_notes_across_the_barline_and_into_another_voice() {
 }
 
 #[test]
+fn sound_and_analyze_take_the_pitches_under_an_ottava_line_as_written() {
+    let dir = temp_dir("sound-ottava");
+    let f = write(
+        &dir,
+        "o.pno",
+        "@ format=1\n\n1 rh.8va | 8va | - | - | - |\n1 rh     | C7 | - | - | - |\n1 lh     | B5 | - | - | - |\n",
+    );
+    let sound = run_ok(&["sound", path(&f)]);
+    assert!(sound.contains("\n1 1      lh B5 | rh C7\n"), "{sound}");
+    let analysis = run_ok(&["analyze", path(&f)]);
+    assert!(analysis.contains("rh C7 / lh B5: m9"), "{analysis}");
+}
+
+fn inspect_ok(test: &str, text: &str) -> String {
+    let dir = temp_dir(test);
+    let f = write(&dir, "s.pno", text);
+    run_ok(&["inspect", path(&f)])
+}
+
+#[test]
+fn inspect_gives_the_cells_of_each_bar_from_its_meter() {
+    let out = inspect_ok(
+        "inspect-meters",
+        "@ format=1\n\n1 @  time=2+3/4\n1 rh | C5 | D5 | E5 | F5 | G5 |\n1 lh | R |\n\n\
+         2 @  time=3/4(2+1)\n2 rh | C5 | D5 | E5 |\n2 lh | R |\n\n\
+         3 @  time=4/4 cells=6\n3 rh | C5 | D5 | E5 | F5 | G5 | A5 |\n3 lh | R |\n",
+    );
+    assert!(out.contains(r#""label":"1","number":1,"start":"0","length":"5","lead":"0","trail":"0","cells":["1","1","1","1","1"]"#), "{out}");
+    assert!(out.contains(r#""label":"2","number":2,"start":"5","length":"3","lead":"0","trail":"0","cells":["1","1","1"]"#), "{out}");
+    assert!(out.contains(r#""label":"3","number":3,"start":"8","length":"6","lead":"0","trail":"0","cells":["1","1","1","1","1","1"]"#), "{out}");
+
+    let dir = temp_dir("inspect-five-eight");
+    let f = write(
+        &dir,
+        "s.pno",
+        "@ format=1\n@ time=5/8\n\n1 rh | C5 D5 E5 F5 G5 |\n1 lh | R |\n",
+    );
+    let run = pno(&["inspect", path(&f)]);
+    assert_eq!(run.code, 1, "{}", run.stdout);
+    assert!(
+        run.stdout.contains("time=5/8 needs a beat pattern"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn inspect_gives_written_times_of_a_pickup_a_split_bar_ties_and_an_ottava() {
+    let out = inspect_ok(
+        "inspect-parts",
+        "@ format=1\n@ time=2/4\n\n0 rh.8va | x 8va |\n0 rh     | x C7 |\n0 lh     | x r |\n\n\
+         1 rh | C5 | D5 |\n1 lh | C3 | - |\n\n2 rh | E5 x |\n2 lh | ~C3 x |\n\n\
+         2b rh | x F5 |\n2b lh | x r |\n\n3 ped | P | - |\n3 rh  | G5 | ~G5 |\n3 lh  | R |\n",
+    );
+    assert!(
+        out.contains(r#""label":"0","number":0,"start":"-1/2","length":"1/2","lead":"1/2""#),
+        "{out}"
+    );
+    assert!(
+        out.contains(r#""label":"2b","number":2,"start":"5/2","length":"1/2","lead":"1/2""#),
+        "{out}"
+    );
+    assert!(out.contains(r#""bar":"0","lane":"rh","hand":"rh","pitch":96,"velocity":68,"on":"0","off":"1/2","tied":false"#), "{out}");
+    assert!(out.contains(r#""bar":"2","lane":"lh","hand":"lh","pitch":48,"velocity":68,"on":"5/2","off":"3","tied":true"#), "{out}");
+    assert!(out.contains(r#""pedal":[{"bar":"3","at":"7/2"}]"#), "{out}");
+    assert!(
+        out.contains(r#"{"hand":"rh","pitch":96,"velocity":68,"on":0,"#),
+        "{out}"
+    );
+    assert!(
+        out.contains(r#"{"hand":"rh","pitch":79,"velocity":68,"on":3.5,"off":5.45}"#),
+        "{out}"
+    );
+    assert!(out.contains(r#"{"label":"2b","start":3}"#), "{out}");
+}
+
+#[test]
+fn inspect_gives_the_seconds_that_musescore_plays() {
+    let out = inspect_ok(
+        "inspect-seconds",
+        "@ format=1\n\n1 tempo | q=60 | _ | _ | _ |\n1 rh | C5 | D5 | E5 | F5 |\n1 lh | R |\n\n\
+         2 tempo | q=120 | _ | _ | _ |\n2 rh | C5 | D5 | E5 | F5:ferm |\n2 lh | R |\n\n\
+         3 tempo | \"rit.\" | - | - | - |\n3 phrase | _ | _ | breath | _ |\n3 rh | C5 | D5 | E5 | F5 |\n3 lh | R |\n\n\
+         4 @ barline=final:ferm\n4 rh | C5 | D5 | E5 | F5 |\n4 lh | R |\n",
+    );
+    // the fermata on a note doubles its time; MuseScore does not play "rit.", a breath mark or a barline fermata
+    assert!(
+        out.contains(r#""seconds":[[0,0],[4,4],[7,5.5],[8,6.5],[16,10.5]]"#),
+        "{out}"
+    );
+}
+
+#[test]
 fn sound_adds_the_notes_that_the_pedal_holds() {
     let dir = temp_dir("sound-pedal");
     let text = "@ format=1
@@ -129,6 +222,30 @@ fn analyze_lists_held_clashes_and_pedal_blur_but_not_short_notes_or_the_tune() {
 }
 
 #[test]
+fn analyze_finds_clashes_when_the_hands_cross() {
+    let dir = temp_dir("analyze-crossed");
+    let f = write(
+        &dir,
+        "c.pno",
+        "@ format=1\n\n1 rh | C4 | - | - | - |\n1 lh | Db4 | - | - | - |\n",
+    );
+    let out = run_ok(&["analyze", path(&f)]);
+    assert!(out.contains("rh C4 / lh Db4: m2"), "{out}");
+}
+
+#[test]
+fn sound_names_the_end_of_a_pickup_bar() {
+    let dir = temp_dir("sound-pickup-end");
+    let f = write(
+        &dir,
+        "p.pno",
+        "@ format=1\n@ time=2/4\n\n0 rh  | x B3 |\n0 lh  | x r |\n0 ped | x P |\n",
+    );
+    let out = run_ok(&["sound", path(&f)]);
+    assert!(out.contains("\n0 end    lh - | rh -  [pedal up]"), "{out}");
+}
+
+#[test]
 fn fmt_reports_check_errors() {
     let dir = temp_dir("fmt-check");
     let text = "@ format=1
@@ -175,6 +292,21 @@ fn insert_writes_rest_bars_in_the_meter_before_them() {
 }
 
 #[test]
+fn insert_on_a_one_staff_score_writes_no_lh_line() {
+    let dir = temp_dir("insert-one-staff");
+    let f = write(
+        &dir,
+        "i.pno",
+        "@ format=1\n@ staves=1\n\n1 rh | C5 | D5 | E5 | F5 |\n",
+    );
+    run_ok(&["bars", "insert", path(&f), "end"]);
+    assert_eq!(
+        read(&f),
+        "@ format=1\n@ staves=1\n\n1 rh | C5 | D5 | E5 | F5 |\n\n2 rh | R |\n"
+    );
+}
+
+#[test]
 fn an_edit_that_fails_check_leaves_the_file_unchanged() {
     let dir = temp_dir("edit-fails");
     let text = "@ format=1\n\n1 rh | C5 | - | - | - |\n1 lh | R |\n\n2 rh | ~C5 | - | - | - |\n2 lh | R |\n";
@@ -198,6 +330,18 @@ fn transpose_spells_in_the_new_key_and_returns() {
     );
     assert!(up.contains("\n2  rh3     | ~E#4 E#4 | _ |\n"), "{up}");
     run_ok(&["transpose", path(&f), "-2"]);
+    assert_eq!(read(&f), before);
+}
+
+#[test]
+fn transpose_down_a_semitone_from_a_sharp_key_and_back() {
+    let (_dir, f) = score_copy("transpose-semitone");
+    let before = read(&f);
+    run_ok(&["transpose", path(&f), "-1"]);
+    let down = read(&f);
+    assert!(down.contains("@ key=3b\n"), "{down}");
+    assert!(down.contains("\n0  rh      | x Bb3:su( |\n"), "{down}");
+    run_ok(&["transpose", path(&f), "1"]);
     assert_eq!(read(&f), before);
 }
 
@@ -283,5 +427,19 @@ fn set_with_an_error_or_an_unknown_bar_leaves_the_file_unchanged() {
     let run = pno(&["set", path(&f), "7 lh | C3 | - | - | - |"]);
     assert_eq!(run.code, 2, "{}", run.stdout);
     assert!(run.stderr.contains("there is no bar 7"), "{}", run.stderr);
+    let run = pno(&["set", path(&f), "@ vel.rh=-8"]);
+    assert_eq!(run.code, 2, "{}", run.stdout);
+    assert!(run.stderr.contains("is a header line"), "{}", run.stderr);
+    assert_eq!(read(&f), text);
+}
+
+#[test]
+fn a_bar_list_where_one_range_is_needed_is_a_usage_error() {
+    let dir = temp_dir("bar-list");
+    let text = "@ format=1\n\n1 rh | C5 | D5 | E5 | F5 |\n1 lh | R |\n\n2 rh | C5 | D5 | E5 | F5 |\n2 lh | R |\n";
+    let f = write(&dir, "s.pno", text);
+    let run = pno(&["transpose", path(&f), "2", "1,2"]);
+    assert_eq!(run.code, 2, "{}", run.stdout);
+    assert!(run.stderr.contains("takes one bar range"), "{}", run.stderr);
     assert_eq!(read(&f), text);
 }

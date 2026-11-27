@@ -82,9 +82,7 @@ pub fn render(midi: &[u8], sound: &Path, out: &Path) -> Result<(), String> {
                 return Ok(());
             }
             run(
-                Command::new(program("PNO_FFMPEG", "ffmpeg"))
-                    .args(["-y", "-loglevel", "error", "-i"])
-                    .arg(&wav)
+                crate::video::ffmpeg().arg("-i").arg(&wav)
                     .arg(out),
                 "ffmpeg",
                 "Install ffmpeg and put it on the PATH, or set PNO_FFMPEG to its path; or export a .wav file",

@@ -234,6 +234,69 @@ fn an_empty_run_that_is_no_note_value_in_a_tuplet_survives_export_and_import() {
 }
 
 #[test]
+fn a_bar_range_that_cuts_a_volta_opens_and_closes_its_brackets() {
+    let dir = temp_dir("render-volta");
+    let score = write(
+        &dir,
+        "v.pno",
+        "@ format=1\n\n1 @ repeat=start\n1 rh | C5 | D5 | E5 | F5 |\n1 lh | R |\n\n2 @ volta=1\n2 rh | G5 | - | - | - |\n2 lh | R |\n\n3 @ repeat=end volta=1\n3 rh | A5 | - | - | - |\n3 lh | R |\n\n4 @ barline=final volta=2\n4 rh | C5 | - | - | - |\n4 lh | R |\n",
+    );
+    let captured = dir.join("captured.musicxml");
+    // A stand-in for MuseScore that keeps the MusicXML that `pno render` gives it.
+    let fake = if cfg!(windows) {
+        write(
+            &dir,
+            "ms.bat",
+            &format!(
+                "@echo off\r\n:loop\r\nif \"%~1\"==\"\" exit /b 1\r\nif /i \"%~x1\"==\".musicxml\" copy /y \"%~1\" \"{}\" >nul\r\nshift\r\ngoto loop\r\n",
+                captured.display()
+            ),
+        )
+    } else {
+        write(
+            &dir,
+            "ms.sh",
+            &format!(
+                "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in *.musicxml) cp \"$a\" '{}';; esac; done\nexit 1\n",
+                captured.display()
+            ),
+        )
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))
+            .expect("script is executable");
+    }
+    std::process::Command::new(env!("CARGO_BIN_EXE_pno"))
+        .args(["render", path(&score), "3-4"])
+        .env("PNO_MUSESCORE", &fake)
+        .output()
+        .expect("pno runs");
+    let xml = std::fs::read_to_string(&captured).expect("render passes MusicXML to MuseScore");
+    let doc = parse(&xml);
+    let endings: Vec<(&str, &str)> = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("ending"))
+        .map(|n| {
+            (
+                n.attribute("number").unwrap_or(""),
+                n.attribute("type").unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(
+        endings,
+        [
+            ("1", "start"),
+            ("1", "stop"),
+            ("2", "start"),
+            ("2", "discontinue")
+        ]
+    );
+}
+
+#[test]
 fn a_mark_of_a_second_dynamics_lane_goes_before_the_level_mark_at_its_time() {
     // MusicXML readers keep the level of the last mark at a time: `f` must come after `fp`.
     let dir = temp_dir("export-dyn-order");
@@ -246,4 +309,74 @@ fn a_mark_of_a_second_dynamics_lane_goes_before_the_level_mark_at_its_time() {
     let fp = xml.find("<fp/>").expect("an fp mark");
     let f = xml.find("<f/>").expect("an f mark");
     assert!(fp < f, "{xml}");
+}
+
+fn types<'a>(doc: &'a Document, tag: &str) -> Vec<&'a str> {
+    doc.descendants()
+        .filter(|n| n.has_tag_name(tag))
+        .map(|n| n.attribute("type").unwrap_or(""))
+        .collect()
+}
+
+#[test]
+fn a_pedal_goes_on_across_the_x_of_a_split_bar() {
+    let dir = temp_dir("export-split-pedal");
+    let score = |ped: &str| {
+        format!(
+            "@ format=1\n\n1 @ cells=3\n1 rh | C5 | D5 | E5 x |\n1 lh | C3 | D3 | E3 x |\n1 ped | P | - | - x |\n\n1b @ cells=2\n1b rh | x F5 | G5 |\n1b lh | x F3 | G3 |\n1b ped | x {ped} | - |\n\n2 rh | R |\n2 lh | R |\n"
+        )
+    };
+    for (ped, want) in [
+        ("-", vec!["start", "stop"]),
+        ("C", vec!["start", "change", "stop"]),
+    ] {
+        let xml = export(&write(&dir, "p.pno", &score(ped)), "split-pedal");
+        assert_eq!(types(&parse(&xml), "pedal"), want, "{ped}");
+    }
+}
+
+#[test]
+fn a_text_line_goes_on_across_a_barline_and_into_a_tuplet() {
+    let dir = temp_dir("export-text-line");
+    let across = "@ format=1\n\n1 tempo | _ | _ | _ | \"rit.\" |\n1 rh | C5 | D5 | E5 | F5 |\n1 lh | R |\n\n2 tempo | - | - | _ | _ |\n2 rh | C5 | D5 | E5 | F5 |\n2 lh | R |\n";
+    let tuplet = "@ format=1\n\n1 rh.txt | \"cresc.\" | 3[- _ _] | _ | _ |\n1 rh | C5 | D5 | E5 | F5 |\n1 lh | R |\n";
+    for score in [across, tuplet] {
+        let xml = export(&write(&dir, "t.pno", score), "text-line");
+        assert_eq!(types(&parse(&xml), "dashes"), ["start", "stop"], "{score}");
+    }
+}
+
+#[test]
+fn a_trill_line_from_a_pickup_bar_stops_on_the_note_at_its_end() {
+    let dir = temp_dir("export-pickup-trill");
+    let score = "@ format=1\n@ time=2/4\n\n0 rh.trl | x tr |\n0 rh     | x C5:tr |\n0 lh     | x r |\n\n1 rh.trl | - _ | _ |\n1 rh     | D5 E5 | F5 |\n1 lh     | R |\n";
+    let xml = export(&write(&dir, "t.pno", score), "pickup-trill");
+    let doc = parse(&xml);
+    let stops: Vec<String> = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("wavy-line") && n.attribute("type") == Some("stop"))
+        .filter_map(|w| w.ancestors().find(|a| a.has_tag_name("note")))
+        .filter_map(|n| child(n, "pitch"))
+        .map(|p| format!("{}{}", text(p, "step"), text(p, "octave")))
+        .collect();
+    assert_eq!(stops, ["D5"]);
+}
+
+#[test]
+fn notes_at_one_time_with_different_alterations_on_one_position_all_get_a_sign() {
+    let dir = temp_dir("export-signs");
+    let score = "@ format=1\n\n1 rh  | F#4 | - | - | - |\n1 rh2 | F#4 | - | - | - |\n1 lh  | R |\n\n2 rh  | F#4 | - | - | - |\n2 rh2 | F4 | - | - | - |\n2 lh  | R |\n\n3 rh  | Fb4 | F#4 | - | - |\n3 rh2 | r | F4 | - | - |\n3 lh  | R |\n";
+    let xml = export(&write(&dir, "s.pno", score), "signs");
+    let doc = parse(&xml);
+    let signs: Vec<&str> = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("accidental"))
+        .filter_map(|n| n.text())
+        .collect();
+    assert_eq!(
+        signs,
+        [
+            "sharp", "sharp", "sharp", "natural", "flat", "sharp", "natural"
+        ]
+    );
 }

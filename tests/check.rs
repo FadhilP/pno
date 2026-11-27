@@ -93,6 +93,11 @@ fn invalid_inputs_give_located_errors() {
             "1: the bar has no lh line",
         ),
         (
+            "missing_rh_beside_bad_rh2",
+            format!("1 rh2 | C5 | D5 | E5 |\n1 lh {R}"),
+            "1: the bar has no rh line",
+        ),
+        (
             "bad_label",
             format!("1 rh {R}\n1 lh {R}\n\n3 rh {R}\n3 lh {R}"),
             "3: this bar is number 2 by its position",
@@ -137,6 +142,92 @@ fn invalid_inputs_give_located_errors() {
             format!("1 rh | C5^q | D5 | E5 | F5 |\n1 lh {R}"),
             "`^q` is not a pitch mark",
         ),
+        (
+            "tuplet_ratio_zero",
+            format!("1 rh | 3:0[C5 D5 E5] | r | r | r |\n1 lh {R}"),
+            "the second number of a tuplet ratio is 1 or more",
+        ),
+        (
+            "infinite_offset",
+            format!("1 @ vel.rh=+inf\n1 rh | C5 | D5 | E5 | F5 |\n1 lh {R}"),
+            "`+inf` is not a number",
+        ),
+        (
+            "infinite_tempo",
+            format!(
+                "1 tempo | q={} | _ | _ | _ |\n1 rh | C5 | D5 | E5 | F5 |\n1 lh {R}",
+                "9".repeat(400)
+            ),
+            "9` is not a number",
+        ),
+        (
+            "tiny_tempo",
+            format!(
+                "1 tempo | ={} | _ | _ | _ |\n1 rh | C5 | D5 | E5 | F5 |\n1 lh {R}",
+                format_args!("0.{}1", "0".repeat(320))
+            ),
+            "a tempo is 1 to 10000 quarter notes per minute",
+        ),
+        (
+            "huge_tempo",
+            format!(
+                "1 tempo | q={} | _ | _ | _ |\n1 rh | C5 | D5 | E5 | F5 |\n1 lh {R}",
+                format_args!("1{}", "0".repeat(305))
+            ),
+            "a tempo is 1 to 10000 quarter notes per minute",
+        ),
+        (
+            "slow_sixteenth_tempo",
+            format!("1 tempo | s=3 | _ | _ | _ |\n1 rh | C5 | D5 | E5 | F5 |\n1 lh {R}"),
+            "a tempo is 1 to 10000 quarter notes per minute",
+        ),
+        (
+            "repeated_attack",
+            format!("1 rh | C5^a+10^a+20 | r | r | r |\n1 lh {R}"),
+            "a pitch takes ^a once",
+        ),
+        (
+            "two_velocity_forms",
+            format!("1 rh | C5^v+5:v+10 | r | r | r |\n1 lh {R}"),
+            "write the velocity offset as :v on the token or as ^v on each pitch, not both",
+        ),
+        (
+            "two_main_grace_notes",
+            format!("1 rh | {{C5^m+E5^m}}G5 | r | r | r |\n1 lh {R}"),
+            "a chord has one main note",
+        ),
+        (
+            "note_mark_on_rest",
+            format!("1 rh | r:st | r | r | r |\n1 lh {R}"),
+            "a rest takes only the marks",
+        ),
+        (
+            "after_grace_on_rest",
+            format!("1 rh | r{{C5}} | r | r | r |\n1 lh {R}"),
+            "grace notes need a main note",
+        ),
+        (
+            "after_grace_tie_to_another_pitch",
+            format!("1 rh | C5{{~G5}} | D5 | E5 | F5 |\n1 lh {R}"),
+            "~G5 has no tie start",
+        ),
+        (
+            "grace_value_on_main_note",
+            format!("1 rh | C5:16 | r | r | r |\n1 lh {R}"),
+            "a value mark (:2 to :64) is only for a grace note",
+        ),
+        (
+            "note_shorter_than_256th",
+            format!("1 rh | 3:128[C5 D5 E5] | r | r | r |\n1 lh {R}"),
+            "is shorter than a 256th",
+        ),
+        (
+            "note_longer_than_breve",
+            format!(
+                "1 @ cells=16\n1 rh | C5 | - | - | - | - | - | - | - | - | - | - | - | - | - | - | - |\n1 lh {R}"
+            ),
+            "a `-` run of 4 whole notes is not one note value",
+        ),
     ];
     for (name, body, want) in cases {
         let run = check_text(name, body);
@@ -147,6 +238,17 @@ fn invalid_inputs_give_located_errors() {
             run.stdout
         );
     }
+}
+
+#[test]
+fn a_tie_into_a_third_volta_starts_in_the_bar_before_the_first() {
+    let run = check_text(
+        "volta3",
+        &format!(
+            "1 @ repeat=start\n1 rh | C5 | D5 | E5 | C5 |\n1 lh {R}\n\n2 @ repeat=end volta=1\n2 rh | G5 | - | - | - |\n2 lh {R}\n\n3 @ repeat=end volta=2\n3 rh | A5 | - | - | - |\n3 lh {R}\n\n4 @ volta=3\n4 rh | ~C5 | - | - | - |\n4 lh {R}"
+        ),
+    );
+    assert_eq!(run.code, 0, "{}", run.stdout);
 }
 
 #[test]

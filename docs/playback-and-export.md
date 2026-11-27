@@ -21,7 +21,7 @@ The user-facing rules of playback are in the README section "Playback". This doc
 
 ## The performance (`perform.rs`)
 
-`perform(analysis, options)` returns a `Performance`: the played notes (`Played`: on, off, key, velocity, staff), the pedal, the tempo map, the meters and the bar times. `Options` has `humanize` (off or a seed), `shaping` (off or `--phrase` amount), `bars` (a range) and `tail` (none, or the release time for sfizz).
+`perform(analysis, options)` returns a `Performance`: the played notes (`Played`: on, off, key, velocity, staff), the pedal, the tempo map, the meters and the bar times. `Options` has `humanize` (off or a seed), `shaping` (off or `--phrase` amount), `bars` (a range), `tail` (none, or the release time for sfizz) and `timing` (`Performed`, or `Notation` for `inspect`: only the tempo marks and the fermatas on notes and rests, as MuseScore plays the MusicXML; it does not play tempo words, breath marks, caesuras or barline fermatas).
 
 The stages, in order:
 

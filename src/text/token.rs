@@ -1,8 +1,8 @@
 use crate::model::{
     AccDisplay, ArpKind, Articulation, Clef, Dyn, DynMark, DynText, Event, GlissLine, Grace,
     GraceNote, Hairpin, Head, Lane, MarkKind, Metronome, Note, OrnamentKind, Ottava, Pedal,
-    PhraseMark, Pitch, PitchMark, Place, SlurStart, Slurs, Staff, Tempo, TempoMark, Text,
-    TextFrame, Tok, TokMark,
+    PhraseMark, Pitch, PitchMark, Place, SlurStart, Slurs, Staff, TEMPO_RANGE, Tempo, TempoMark,
+    Text, TextFrame, Tok, TokMark,
 };
 
 #[derive(Debug)]
@@ -195,6 +195,14 @@ fn parse_tempo(w: &str) -> Result<Tempo, String> {
     if text.is_none() && mark.is_none() {
         return Err(format!("`{w}` is not a tempo mark"));
     }
+    let qpm = mark.as_ref().map(TempoMark::quarters_per_minute);
+    if qpm.is_some_and(|q| !TEMPO_RANGE.contains(&q)) {
+        return Err(format!(
+            "a tempo is {} to {} quarter notes per minute",
+            TEMPO_RANGE.start(),
+            TEMPO_RANGE.end()
+        ));
+    }
     Ok(Tempo {
         text,
         mark,
@@ -233,7 +241,7 @@ fn parse_tempo_number(s: &str) -> Result<f64, String> {
 fn parse_number(s: &str) -> Result<f64, String> {
     let ok = !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || c == '.');
     match s.parse::<f64>() {
-        Ok(v) if ok => Ok(v),
+        Ok(v) if ok && v.is_finite() => Ok(v),
         _ => Err(format!("`{s}` is not a number")),
     }
 }
@@ -313,8 +321,20 @@ fn event(c: &mut Cursor) -> Result<Event, String> {
     } else {
         None
     };
-    if before.is_some() && !matches!(head, Head::Chord(_)) {
-        return Err("grace notes need a main note".into());
+    let has_grace = before.is_some() || after.is_some();
+    match &head {
+        Head::Chord(notes) => one_velocity_form(notes, &marks)?,
+        _ if has_grace => return Err("grace notes need a main note".into()),
+        _ if !marks.iter().all(|m| m.on_rest()) => {
+            return Err(
+                "a rest takes only the marks :ferm, :fermi, :small, :bb, :be, :b1, :su and :sd"
+                    .into(),
+            );
+        }
+        _ => {}
+    }
+    if marks.iter().any(|m| matches!(m, TokMark::GraceValue(_))) {
+        return Err("a value mark (:2 to :64) is only for a grace note".into());
     }
     Ok(Event {
         grace: before,
@@ -332,6 +352,7 @@ fn grace(c: &mut Cursor) -> Result<Grace, String> {
     loop {
         let chord = chord(c)?;
         let marks = tok_marks(c)?;
+        one_velocity_form(&chord, &marks)?;
         let slurs = slurs(c)?;
         notes.push(GraceNote {
             notes: chord,
@@ -371,6 +392,9 @@ fn note(c: &mut Cursor) -> Result<Note, String> {
     let mut marks = Vec::new();
     while c.eat('^') {
         marks.push(pitch_mark(c)?);
+    }
+    if let Some(s) = repeated(&marks, pitch_mark_slot) {
+        return Err(format!("a pitch takes {s} once"));
     }
     Ok(Note {
         tied,
@@ -464,7 +488,55 @@ fn tok_marks(c: &mut Cursor) -> Result<Vec<TokMark>, String> {
         let name = c.take_while(|ch| ch.is_ascii_alphanumeric() || "#/+-.".contains(ch));
         marks.push(tok_mark(name)?);
     }
+    if let Some(s) = repeated(&marks, tok_mark_slot) {
+        return Err(format!("a token takes {s} once"));
+    }
     Ok(marks)
+}
+
+// The marks that hold one value. A pitch or a token takes each of them once.
+fn pitch_mark_slot(m: &PitchMark) -> Option<&'static str> {
+    match m {
+        PitchMark::Vel(_) | PitchMark::Mute => Some("^v"),
+        PitchMark::Attack(_) => Some("^a"),
+        PitchMark::Release(_) => Some("^r"),
+        PitchMark::TieUp | PitchMark::TieDown => Some("^tu or ^td"),
+        _ => None,
+    }
+}
+
+fn tok_mark_slot(m: &TokMark) -> Option<&'static str> {
+    match m {
+        TokMark::Vel(_) | TokMark::Mute => Some(":v"),
+        TokMark::StemUp | TokMark::StemDown => Some(":up or :down"),
+        TokMark::SlurUp | TokMark::SlurDown => Some(":su or :sd"),
+        _ => None,
+    }
+}
+
+fn repeated<T>(marks: &[T], slot: fn(&T) -> Option<&'static str>) -> Option<&'static str> {
+    let slots: Vec<&'static str> = marks.iter().filter_map(slot).collect();
+    slots
+        .iter()
+        .enumerate()
+        .find(|(i, s)| slots[..*i].contains(s))
+        .map(|(_, s)| *s)
+}
+
+fn one_velocity_form(notes: &[Note], marks: &[TokMark]) -> Result<(), String> {
+    let on_token = marks
+        .iter()
+        .any(|m| matches!(m, TokMark::Vel(_) | TokMark::Mute));
+    let on_pitch = notes
+        .iter()
+        .flat_map(|n| &n.marks)
+        .any(|m| matches!(m, PitchMark::Vel(_) | PitchMark::Mute));
+    if on_token && on_pitch {
+        return Err(
+            "write the velocity offset as :v on the token or as ^v on each pitch, not both".into(),
+        );
+    }
+    Ok(())
 }
 
 const ORNAMENTS: [(&str, OrnamentKind); 10] = [

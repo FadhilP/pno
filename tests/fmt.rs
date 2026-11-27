@@ -104,6 +104,31 @@ fn fix_splits_runs_and_renumbers_bars() {
 }
 
 #[test]
+fn fix_leaves_a_tuplet_with_no_valid_ratio_to_check() {
+    let cases = [
+        (
+            "9[C5 D5 E5 F5 G5 A5 B5 C6 D6]",
+            "needs its ratio, for example 9:8[",
+        ),
+        (
+            "3:3[C5 D5 E5]",
+            "the span of 3:3[ divided by 3 is not one plain note value",
+        ),
+    ];
+    for (group, want) in cases {
+        let dir = temp_dir("fmt-ratio");
+        let f = write(
+            &dir,
+            "t.pno",
+            &format!("@ format=1\n\n1 rh | {group} | r | r | r |\n1 lh | R |\n"),
+        );
+        let run = pno(&["fmt", path(&f), "--fix"]);
+        assert_eq!(run.code, 1, "{group}: {}{}", run.stdout, run.stderr);
+        assert!(run.stdout.contains(want), "{group}: {}", run.stdout);
+    }
+}
+
+#[test]
 fn fmt_refuses_a_file_that_does_not_parse() {
     let dir = temp_dir("fmt-bad");
     let f = write(

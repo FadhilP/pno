@@ -87,7 +87,7 @@ cargo install --path .
 - [MuseScore 4](https://musescore.org) for `render`, for PDF, PNG, SVG and audio export, and for `.mxl` and `.mscz` import. If it is not in the default place, set `PNO_MUSESCORE` to the path of its program.
 - For audio with an SFZ piano (`--sound`): [sfizz](https://github.com/sfztools/sfizz/releases) (the Windows zip contains `sfizz_render.exe`; put it on the `PATH` or set `PNO_SFIZZ`), and [ffmpeg](https://ffmpeg.org) for `.mp3`, `.flac`, `.ogg` and `.mp4` (or set `PNO_FFMPEG`). A free SFZ piano: [Salamander Grand Piano](https://github.com/sfzinstruments/SalamanderGrandPiano) (CC BY 3.0).
 - For `pno a2p`: Python 3.10 (`python` on the `PATH`, or set `PNO_PYTHON`) and ffmpeg. The first run makes a Python environment in `~/.cache/audio-to-pno` (about 1.3 GB, 3.8 GB with CUDA) and downloads the models.
-- For Claude Code, copy `skill/pno` to `~/.claude/skills/pno`, and `skill/audio-to-pno` to `~/.claude/skills/audio-to-pno`.
+- For Claude Code, copy `skill/pno` to `~/.claude/skills/pno`, and `skill/audio-to-pno` without its `tests` folder to `~/.claude/skills/audio-to-pno`.
 
 ## Use
 
@@ -106,13 +106,14 @@ pno export score.pno out.mp3 --sound piano.sfz --humanize --phrase
 | `check FILE [BARS]` | Syntax, bar fill, note values, ties and open spans. Each error gives the bar, lane and cell, and most give a correction. |
 | `fmt FILE [--fix] [--check]` | Writes the canonical form, then checks. `--fix` splits invalid `-` runs and renumbers the bars. |
 | `import FILE [-o OUT] [--keep stems,beams]` | MusicXML (and `.mxl`, `.mscz`) to `pno`, with a report of each dropped element. |
-| `export FILE OUT... [--humanize [--seed N]] [--phrase[=AMOUNT]] [--sound SFZ] [--bars B] [--colors RH,LH] [--sheet [below\|top]]` | MusicXML and MIDI directly; PDF, PNG, SVG and the other MuseScore formats through MuseScore, with no pedal marks (MusicXML, `.mxl`, `.mscz` and `.mscx` keep them, and all playback uses the pedal). Audio through MuseScore, or with `--sound` through sfizz (`.wav`, and `.mp3`, `.flac`, `.ogg` through ffmpeg). A video (`.mp4`) with `--sound`, and with `--sheet` the score under or over the notes (through MuseScore). With several output files, MIDI and the audio and video made with `--sound` play one performance; each option applies to the formats that use it. A file that cannot be written (for example one that another program has open) is named, and the other files are still written. See [Playback](#playback). |
-| `render FILE [BARS] [-o OUT] [--dpi N]` | A trimmed PNG of a bar range or of the score. |
+| `export FILE OUT... [--humanize [--seed N]] [--phrase[=AMOUNT]] [--sound SFZ] [--bars RANGE] [--colors RH,LH] [--sheet [below\|top]]` | MusicXML and MIDI directly; PDF, PNG, SVG and the other MuseScore formats through MuseScore, with no pedal marks (MusicXML, `.mxl`, `.mscz` and `.mscx` keep them, and all playback uses the pedal). Audio through MuseScore, or with `--sound` through sfizz (`.wav`, and `.mp3`, `.flac`, `.ogg` through ffmpeg). A video (`.mp4`) with `--sound`, and with `--sheet` the score under or over the notes (through MuseScore). With several output files, MIDI and the audio and video made with `--sound` play one performance; each option applies to the formats that use it. A file that cannot be written (for example one that another program has open) is named, and the other files are still written. See [Playback](#playback). |
+| `render FILE [RANGE] [-o OUT] [--dpi N]` | A trimmed PNG of a bar range or of the score. |
 | `sound FILE [BARS] [--pedal] [--velocity]` | The pitches that sound at each onset, with held notes and the pedal. `--velocity` adds the MIDI velocity of each new note (`C5@80`). |
+| `inspect FILE` | JSON for programs: each bar (label, number, start, length, `x` time, cells), each written note (bar, lane, hand, pitch, velocity, on, off, tied) and pedal event in exact quarter notes, and the notes of the MuseScore audio with its seconds at each tempo change. |
 | `analyze FILE [BARS] [--all]` | The chord of each beat, dissonances that sound a beat or more between the hands and under the pedal, repeated bars. |
 | `set FILE LINE...` | Replaces lines by bar and lane, or adds a lane to a bar. |
-| `phrase FILE` | Writes the phrases that `--phrase` finds as `/` and `//` marks, and prints why each starts. |
-| `bars insert\|delete\|copy`, `transpose` | Structural edits that are error-prone as text edits. |
+| `phrase FILE` | Writes the phrases that `--phrase` finds as `/` and `//` marks, and prints why each starts. The file must be formatted, pass `check` and have no phrase lines. |
+| `bars insert\|delete\|copy`, `transpose FILE SEMITONES [RANGE]` | Structural edits that are error-prone as text edits. |
 | `spec [SECTION]` | Prints the format reference, for example `pno spec 3.7`. |
 | `a2p ARGS...` | The evidence tool of the `audio-to-pno` skill (stems, beats, model notes, sung tune, chords, bass, comparison with the recording). `pno a2p -h` lists its commands. |
 

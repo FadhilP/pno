@@ -373,7 +373,8 @@ fn sfizz_plays_the_score_with_an_sfz_instrument() {
             .any(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs() > 8),
         "the silence of the 4 s tail is cut"
     );
-    if Command::new("ffmpeg").arg("-version").output().is_ok() {
+    let ffmpeg = std::env::var("PNO_FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
+    if Command::new(ffmpeg).arg("-version").output().is_ok() {
         let mp3 = dir.join("s.mp3");
         let run = pno(&["export", path(&score), path(&mp3), "--sound", path(&sfz)]);
         assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
@@ -617,6 +618,51 @@ fn tempo_words_are_whole_words_and_changes_end_by_rule() {
         rit.len() > 2 && rit.windows(2).all(|w| w[0] >= w[1]),
         "the final ritardando starts at the a tempo: {rit:?}"
     );
+}
+
+#[test]
+fn a_word_that_only_starts_like_a_tempo_word_keeps_the_tempo() {
+    let dir = temp_dir("play-strings");
+    let score = |words: &str| {
+        format!(
+            "@ format=1\n\n1 rh.txt | \"{words}\" | _ | _ | _ |\n1 rh | C5 | D5 | E5 | F5 |\n1 lh | R |\n\n2 rh | C5 | D5 | E5 | F5 |\n2 lh | R |\n"
+        )
+    };
+    let m = export(
+        &dir,
+        &write(&dir, "s.pno", &score("like strings")),
+        "s.mid",
+        &[],
+    );
+    assert_eq!(m.tempo, vec![(0, 120)]);
+    let m = export(&dir, &write(&dir, "a.pno", &score("string.")), "a.mid", &[]);
+    assert!(m.tempo.len() > 1, "string. is stringendo: {:?}", m.tempo);
+}
+
+#[test]
+fn a_trill_line_trills_each_note_under_it() {
+    let dir = temp_dir("play-trill-line");
+    let text = "@ format=1\n\n1 rh.trl | tr | - | _ | _ |\n1 rh     | C5:tr | D5 | E5 | F5 |\n1 lh     | R |\n";
+    let m = export(&dir, &write(&dir, "t.pno", text), "t.mid", &[]);
+    let keys =
+        |from: u32, to: u32| -> Vec<u8> { keys_from(&m, from, to).iter().map(|n| n.1).collect() };
+    assert!(keys(480, 960).contains(&76), "D5 trills with E5");
+    assert_eq!(
+        keys(960, 1920),
+        [76, 77],
+        "E5 and F5 after the line play once"
+    );
+}
+
+#[test]
+fn a_grace_note_tied_into_its_chord_sounds_once() {
+    let dir = temp_dir("play-grace-tie");
+    let text = "@ format=1\n\n1 rh | {C4,E4}~C4+~E4+G4 | r | r | r |\n1 lh | R |\n";
+    let m = export(&dir, &write(&dir, "g.pno", text), "g.mid", &[]);
+    let c4: Vec<_> = m.notes.iter().filter(|n| n.key == 60).collect();
+    let g4 = m.notes.iter().find(|n| n.key == 67).expect("G4");
+    assert_eq!(c4.len(), 1, "C4 is struck once");
+    assert_eq!(c4[0].off, g4.off, "C4 is held through the chord");
 }
 
 #[test]

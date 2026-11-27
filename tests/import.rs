@@ -109,6 +109,45 @@ fn velocity_lines_survive_export_and_import() {
     assert_eq!(read(&back), text);
 }
 
+// Exports the text and imports it again.
+fn pno_round_trip(name: &str, text: &str) -> String {
+    let dir = temp_dir(name);
+    let f = write(&dir, "a.pno", text);
+    let xml = dir.join("a.musicxml");
+    let back = dir.join("back.pno");
+    export(&f, &xml);
+    let run = import(&xml, &back, &[]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    read(&back)
+}
+
+#[test]
+fn dynamics_of_both_staves_at_one_time_survive_export_and_import() {
+    let text = "@ format=1\n\n1 rh.dyn | f | _ | _ | _ |\n1 rh     | C5 | D5 | E5 | F5 |\n1 lh     | C3 | D3 | E3 | F3 |\n1 lh.dyn | p | _ | _ | _ |\n\n2 rh     | C5 | D5 | E5 | F5 |\n2 lh     | C3 | D3 | E3 | F3 |\n";
+    assert_eq!(pno_round_trip("import-dyn-both", text), text);
+}
+
+#[test]
+fn a_mark_of_one_staff_kept_past_a_new_table_velocity_survives_export_and_import() {
+    let text = "@ format=1\n\n1 @      vel.f=49\n1 rh     | C5 | D5 | E5 | F5 |\n1 lh     | C3 | D3 | E3 | F3 |\n1 lh.dyn | _ | _ | f | _ |\n\n2 @      vel.f=96\n2 rh.dyn | f | _ | _ | _ |\n2 rh     | C5 | D5 | E5 | F5 |\n2 lh     | C3 | D3 | E3 | F3 |\n2 lh.dyn | fz | _ | f | _ |\n";
+    assert_eq!(pno_round_trip("import-dyn-table", text), text);
+}
+
+#[test]
+fn an_after_grace_slash_survives_export_and_import() {
+    let text = "@ format=1\n\n1 rh | D5{/C5} | E5 | F5 | G5 |\n1 lh | R |\n";
+    assert_eq!(pno_round_trip("import-after-slash", text), text);
+}
+
+#[test]
+fn ties_into_a_second_volta_survive_export_and_import() {
+    let same_voice = "@ format=1\n\n1 @  repeat=start\n1 rh | C5 | D5 | E5 | C5 |\n1 lh | R |\n\n2 @  repeat=end volta=1\n2 rh | G5 | - | - | - |\n2 lh | R |\n\n3 @  barline=final volta=2\n3 rh | ~C5 | - | - | - |\n3 lh | R |\n";
+    let other_voice = "@ format=1\n\n1 @   repeat=start\n1 rh  | C5 | D5 | E5 | C5 |\n1 lh  | R |\n\n2 @   repeat=end volta=1\n2 rh  | G5 | - | - | - |\n2 lh  | R |\n\n3 @   barline=final volta=2\n3 rh  | R |\n3 rh2 | ~C5 | - | - | - |\n3 lh  | R |\n";
+    for text in [same_voice, other_voice] {
+        assert_eq!(pno_round_trip("import-volta-tie", text), text);
+    }
+}
+
 #[test]
 fn import_does_not_overwrite_without_an_output_file() {
     let dir = temp_dir("import-exists");
@@ -472,6 +511,115 @@ fn a_note_at_a_time_that_no_slot_shows_stops_the_import() {
     assert!(!run.stderr.contains("internal"), "{}", run.stderr);
 }
 
+#[test]
+fn numbers_that_pno_cannot_write_stop_the_import() {
+    let time = |beats: &str| format!("<time><beats>{beats}</beats><beat-type>4</beat-type></time>");
+    let bar = |upper: &str| {
+        format!(
+            "{upper}<backup><duration>2</duration></backup>{}</measure>",
+            bar_rest(2, 2)
+        )
+    };
+    let half = note("G", 2, "half", 1, "");
+    let triplet = note(
+        "G",
+        2,
+        "half",
+        1,
+        "<time-modification><actual-notes>3</actual-notes><normal-notes>0</normal-notes></time-modification>",
+    );
+    let metronome = "<direction><direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>NaN</per-minute></metronome></direction-type></direction>";
+    let cases = [
+        ("beats", time("0"), bar(&half), "the time signature 0/4"),
+        (
+            "normal",
+            time("2"),
+            bar(&triplet),
+            "the time modification 3:0",
+        ),
+        (
+            "octave",
+            time("2"),
+            bar(&half.replace("<octave>5</octave>", "<octave>10</octave>")),
+            "the octave 10",
+        ),
+        (
+            "tempo",
+            time("2"),
+            bar(&format!("<sound tempo=\"0\"/>{half}")),
+            "the tempo `0`",
+        ),
+        (
+            "tiny_tempo",
+            time("2"),
+            bar(&format!("<sound tempo=\"0.5\"/>{half}")),
+            "the tempo `0.5`",
+        ),
+        (
+            "per_minute",
+            time("2"),
+            bar(&format!("{metronome}{half}")),
+            "the tempo `NaN`",
+        ),
+        (
+            "slur_number",
+            time("2"),
+            bar(&note(
+                "G",
+                2,
+                "half",
+                1,
+                "<notations><slur type=\"start\" number=\"x\"/></notations>",
+            )),
+            "the number `x` of <slur>",
+        ),
+    ];
+    for (name, time, measure, want) in cases {
+        let dir = temp_dir(name);
+        let src = write(&dir, "n.musicxml", &piano(1, &time, &measure));
+        let run = import(&src, &dir.join("n.pno"), &[]);
+        assert_ne!(run.code, 0, "{name}");
+        assert!(
+            run.stderr.contains(&format!(
+                "the import stops at measure 1: {want} is not supported"
+            )),
+            "{name}: {}",
+            run.stderr
+        );
+    }
+}
+
+#[test]
+fn a_note_mark_on_a_rest_is_dropped_with_a_note() {
+    let rest = "<note><rest/><duration>1</duration><voice>1</voice><type>quarter</type><staff>1</staff><notations><articulations><staccato/></articulations><fermata/></notations></note>";
+    let m1 = format!(
+        "{rest}{}<backup><duration>2</duration></backup>{}</measure>",
+        note("G", 1, "quarter", 1, ""),
+        bar_rest(2, 2),
+    );
+    let xml = piano(
+        1,
+        "<time><beats>2</beats><beat-type>4</beat-type></time>",
+        &m1,
+    );
+    let dir = temp_dir("import-rest-mark");
+    let src = write(&dir, "r.musicxml", &xml);
+    let out = dir.join("r.pno");
+    let run = import(&src, &out, &[]);
+    assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout
+            .contains("measure 1: a note mark on a rest is dropped"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        read(&out).contains("1 rh | r:ferm | G5 |"),
+        "{}",
+        read(&out)
+    );
+}
+
 fn piano(divisions: u32, time: &str, measures: &str) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><score-partwise version=\"4.0\"><part-list><score-part id=\"P1\"><part-name>Piano</part-name></score-part></part-list><part id=\"P1\"><measure number=\"1\"><attributes><divisions>{divisions}</divisions><key><fifths>0</fifths></key>{time}<staves>2</staves><clef number=\"1\"><sign>G</sign><line>2</line></clef><clef number=\"2\"><sign>F</sign><line>4</line></clef></attributes>{measures}</part></score-partwise>"
@@ -559,6 +707,76 @@ fn a_trill_line_that_starts_and_stops_on_one_note_is_a_trill_line_mark() {
     );
     let text = round_trip("import-one-note-trill", &xml);
     assert!(text.contains("G5:trl"), "{text}");
+}
+
+#[test]
+fn trill_lines_over_a_repeated_pitch_or_ending_in_another_voice_survive_export_and_import() {
+    let repeated = "@ format=1\n\n1 rh.trl | tr | - | - | - |\n1 rh     | C5:tr | D5 | C5 | ~C5 |\n1 lh     | R |\n";
+    // The stop on F5 in voice 1 comes before the start on C5 in voice 2 in the MusicXML.
+    let other_voice = "@ format=1\n\n1 rh.trl | tr | - | - | - |\n1 rh     | E5 | - | F5 | - |\n1 rh2    | C5:tr | - | D5 | r |\n1 lh     | R |\n";
+    for text in [repeated, other_voice] {
+        assert_eq!(pno_round_trip("import-trill-order", text), text);
+    }
+}
+
+#[test]
+fn a_trill_line_mark_tied_from_a_chord_or_on_a_grace_note_survives_export_and_import() {
+    for line in [
+        "1 rh | E5:trl | C4+~E5 | r | r |",
+        "1 rh | C4+E5:trl | ~E5 | r | r |",
+        "1 rh | {E5:trl}F5 | r | r | r |",
+        "1 rh | {E5:trl}~E5 | r | r | r |",
+    ] {
+        let text = format!("@ format=1\n\n{line}\n1 lh | R |\n");
+        assert_eq!(pno_round_trip("import-trl-chord", &text), text);
+    }
+}
+
+#[test]
+fn a_dashes_stop_closes_the_tempo_line_of_its_staff_when_numbers_repeat() {
+    // MuseScore numbers the lines of each staff from 1.
+    let direction = |attrs: &str, kinds: &[&str], staff: u32| {
+        let types: String = kinds
+            .iter()
+            .map(|k| match *k {
+                "start" | "stop" => {
+                    format!("<direction-type><dashes type=\"{k}\" number=\"1\"/></direction-type>")
+                }
+                words => format!("<direction-type><words>{words}</words></direction-type>"),
+            })
+            .collect();
+        format!("<direction {attrs}>{types}<staff>{staff}</staff></direction>")
+    };
+    let m1 = format!(
+        "{}{}{}{}{}{}<backup><duration>4</duration></backup>{}{}{}{}{}{}</measure>",
+        note("C", 1, "quarter", 1, ""),
+        direction(
+            "placement=\"above\" system=\"only-top\"",
+            &["rit.", "start"],
+            1
+        ),
+        note("D", 1, "quarter", 1, ""),
+        note("E", 1, "quarter", 1, ""),
+        direction("placement=\"above\"", &["stop"], 1),
+        note("F", 1, "quarter", 1, ""),
+        direction("placement=\"below\"", &["cresc.", "start"], 2),
+        note("C", 1, "quarter", 2, ""),
+        note("D", 1, "quarter", 2, ""),
+        note("E", 1, "quarter", 2, ""),
+        note("F", 1, "quarter", 2, ""),
+        direction("placement=\"below\"", &["stop"], 2),
+    );
+    let xml = piano(
+        1,
+        "<time><beats>4</beats><beat-type>4</beat-type></time>",
+        &m1,
+    );
+    let text = round_trip("import-dashes-numbers", &xml);
+    assert!(text.contains("1 tempo  | _ | \"rit.\" | - | _ |"), "{text}");
+    assert!(
+        text.contains("1 lh.txt | \"cresc.\" | - | - | - |"),
+        "{text}"
+    );
 }
 
 #[test]

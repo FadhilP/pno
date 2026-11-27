@@ -21,7 +21,7 @@ fn changes(bar: &Bar) -> Vec<String> {
     attrs.chain(lines).collect()
 }
 
-fn rest_bar(meter_of: &Bar) -> Result<Bar, String> {
+fn rest_bar(meter_of: &Bar, staves: &[Staff]) -> Result<Bar, String> {
     let meter = meter_of.layout.meter.clone();
     let cells = meter.cells()?;
     let full: Frac = cells.iter().copied().sum();
@@ -44,7 +44,7 @@ fn rest_bar(meter_of: &Bar) -> Result<Bar, String> {
         label: String::new(),
         src: 0,
         attrs: Vec::new(),
-        lines: vec![rest(Staff::Upper), rest(Staff::Lower)],
+        lines: staves.iter().map(|&staff| rest(staff)).collect(),
         layout: BarLayout {
             meter,
             cells,
@@ -61,7 +61,12 @@ pub fn insert(score: &mut Score, at: usize, count: usize) -> Result<(), String> 
             "the file has no bar to take the meter from; write the first bar by hand".into(),
         );
     };
-    let bar = rest_bar(meter_of)?;
+    let staves: &[Staff] = if score.one_staff() {
+        &[Staff::Upper]
+    } else {
+        &[Staff::Upper, Staff::Lower]
+    };
+    let bar = rest_bar(meter_of, staves)?;
     score.bars.splice(at..at, std::iter::repeat_n(bar, count));
     Ok(())
 }
@@ -107,7 +112,9 @@ fn interval(semitones: i32, fifths: i32) -> (Interval, i32) {
     } else {
         base - 12
     };
-    let steps = (4 * shift).rem_euclid(7) + 7 * semitones.div_euclid(12);
+    // `shift` fifths and `semitones` differ by whole octaves.
+    let octaves = (7 * shift - semitones) / 12;
+    let steps = 4 * shift - 7 * octaves;
     (Interval { steps, semitones }, shift)
 }
 
@@ -267,6 +274,11 @@ pub fn set_lines(src: &str, labels: &[&str], new: &[String]) -> Result<String, S
                 "`{line}` is not a line of a bar: it starts with a bar and a lane"
             ));
         };
+        if bar == "@" {
+            return Err(format!(
+                "`{line}` is a header line: edit it in the file; set takes bar lines"
+            ));
+        }
         if !labels.contains(&bar) {
             return Err(format!("there is no bar {bar}"));
         }
