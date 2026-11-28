@@ -68,11 +68,7 @@ pub fn parse(text: &str) -> Parsed {
         }
     }
     if !header.iter().any(|a| matches!(a, Attr::Format(1))) {
-        diags.push(Diag::error(
-            1,
-            "header",
-            "the header needs `@ format=1`",
-        ));
+        diags.push(Diag::error(1, "header", "the header needs `@ format=1`"));
     }
     let mut bars = assemble(lines, &header, &mut diags);
     mark_extended(&mut bars);

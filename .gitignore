@@ -4,3 +4,5 @@ __pycache__/
 *.stackdump
 # The user's own arranging defaults (from scores they own); local only
 /skill/audio-to-pno/style-guide.md
+# The full a2p test record: per-song rows of RWC-P (CC BY-NC) and other data that cannot be published; local only
+/docs/a2p-results.md

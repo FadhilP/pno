@@ -14,6 +14,8 @@ basic-pitch[onnx]==0.4.0
 # basic-pitch and transkun import pkg_resources, which setuptools 81 removed
 setuptools<81
 beat-this==1.1.0
+# masked-diffusion beat tracker fused with beat-this and SheetSage2 in `grid` (CC BY-NC 4.0), at a fixed commit
+md-beat-this @ https://github.com/fosfrancesco/md_beat_this/archive/ab0011254b12c5fcaa4ae157506e912ddf41b257.zip
 # transkun needs ncls; ncls 0.0.70 and later have no Windows wheel for Python 3.10 and need a C compiler
 ncls==0.0.68
 transkun==2.0.1

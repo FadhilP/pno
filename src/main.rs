@@ -161,6 +161,12 @@ struct ExportArgs {
     /// Video: show the score in a band below the keyboard or at the top, with a cursor that follows the music
     #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "below")]
     sheet: Option<sheet::Place>,
+    /// Video: a picture or a video behind the falling notes; it fills the frame, darker, and a video loops
+    #[arg(long, value_name = "FILE")]
+    background: Option<PathBuf>,
+    /// Video: the brightness of the background, from 0 (black) to 1 (as it is); 0.55 by default
+    #[arg(long, value_name = "LEVEL")]
+    background_level: Option<f64>,
 }
 
 #[derive(Subcommand)]
@@ -479,6 +485,7 @@ struct Sources<'a> {
     released: Option<perform::Performance>,
     sound: Option<&'a Path>,
     hands: video::Hands,
+    background: Option<video::Background<'a>>,
     xml: Option<String>,
     // The notation without pedal marks, for PDF, PNG, SVG and the other picture formats.
     notation_xml: Option<String>,
@@ -499,7 +506,13 @@ fn export_one(out: &Path, kind: Output, src: &Sources) -> Result<Vec<PathBuf>, S
             let silent = render::temp_path("mp4");
             let (sound, picture) = std::thread::scope(|s| {
                 let sound = s.spawn(|| audio::render(&bytes, sfz, &wav));
-                let picture = video::render(p, &src.hands, src.sheet.as_ref(), &silent);
+                let picture = video::render(
+                    p,
+                    &src.hands,
+                    src.sheet.as_ref(),
+                    src.background.as_ref(),
+                    &silent,
+                );
                 (sound.join(), picture)
             });
             let sound = sound.unwrap_or_else(|_| Err("the audio render failed".into()));
@@ -690,6 +703,8 @@ fn export(args: ExportArgs) -> Result<(), Failure> {
         bars,
         colors,
         sheet,
+        background,
+        background_level,
     } = args;
     let score = checked(&file)?;
     let a = analysis::Analysis::new(&score);
@@ -707,6 +722,21 @@ fn export(args: ExportArgs) -> Result<(), Failure> {
     }
     if sheet.is_some() && !has(Output::Video) {
         return Err(usage("--sheet applies only to video output"));
+    }
+    if background.is_some() && !has(Output::Video) {
+        return Err(usage("--background applies only to video output"));
+    }
+    if background_level.is_some_and(|l| !(0.0..=1.0).contains(&l)) {
+        return Err(usage("--background-level must be from 0 to 1"));
+    }
+    if background_level.is_some() && background.is_none() {
+        return Err(usage("--background-level needs --background"));
+    }
+    if let Some(b) = background.as_ref().filter(|b| !b.is_file()) {
+        return Err(Failure {
+            code: 1,
+            msg: format!("there is no file {}", b.display()),
+        });
     }
     let sampled_with_sound = sampled && sound.is_some();
     let performed = has(Output::Midi) || sampled_with_sound;
@@ -767,6 +797,10 @@ fn export(args: ExportArgs) -> Result<(), Failure> {
             .transpose()?,
         sound: sound.as_deref(),
         hands,
+        background: background.as_deref().map(|file| video::Background {
+            file,
+            level: background_level.unwrap_or(video::BACKDROP_LEVEL),
+        }),
         xml: needs_xml
             .then(|| xml_with(musicxml::PedalMarks::Show))
             .transpose()?,

@@ -276,6 +276,40 @@ fn export_options_name_the_formats_they_apply_to() {
         "{}",
         run.stderr
     );
+    let run = pno(&["export", path(&score), path(&pdf), "--background", "x.png"]);
+    assert_eq!(run.code, 2);
+    assert!(
+        run.stderr.contains("--background applies only to video"),
+        "{}",
+        run.stderr
+    );
+    let run = pno(&[
+        "export",
+        path(&score),
+        path(&pdf),
+        "--background-level",
+        "2",
+    ]);
+    assert_eq!(run.code, 2);
+    assert!(
+        run.stderr
+            .contains("--background-level must be from 0 to 1"),
+        "{}",
+        run.stderr
+    );
+    let run = pno(&[
+        "export",
+        path(&score),
+        path(&pdf),
+        "--background-level",
+        "0.3",
+    ]);
+    assert_eq!(run.code, 2);
+    assert!(
+        run.stderr.contains("--background-level needs --background"),
+        "{}",
+        run.stderr
+    );
     let wav = dir.join("x.wav");
     let sf2 = write(&dir, "piano.sf2", "");
     let run = pno(&["export", path(&score), path(&wav), "--sound", path(&sf2)]);

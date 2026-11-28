@@ -119,5 +119,41 @@ class OddBarsTest(unittest.TestCase):
             self.assertEqual(a2p.odd_bars(Path(folder), beats, downbeats, 4, 0), {})
 
 
+class FuseBeatsTest(unittest.TestCase):
+    def test_majority_vote_drops_one_trackers_double_time(self):
+        slow = [1.0 + i for i in range(16)]
+        fast = [1.0 + 0.5 * i for i in range(31)]
+        bt = dict(beats=slow, downbeats=slow[::4])
+        ss = dict(beats=[t + 0.01 for t in slow], downbeats=[t + 0.01 for t in slow[::4]])
+        md = dict(beats=fast, downbeats=fast[::8])
+        fused = a2p.fuse_beats([bt, ss, md])
+        self.assertEqual(len(fused['beats']), len(slow))
+        self.assertLess(np.max(np.abs(np.array(fused['beats']) - np.array(slow))), 0.015)
+        self.assertEqual(len(fused['downbeats']), 4)
+
+    def test_two_agreeing_trackers_fuse_near_midpoint(self):
+        a = [1.0 + 0.5 * i for i in range(10)]
+        b = [t + 0.03 for t in a]
+        c = [t + 0.25 for t in a]
+        fused = a2p.fuse_beats([dict(beats=a, downbeats=a[::4]), dict(beats=b, downbeats=b[::4]), dict(beats=c, downbeats=c[::4])])
+        self.assertEqual(len(fused['beats']), len(a))
+        self.assertLess(np.max(np.abs(np.array(fused['beats']) - (np.array(a) + 0.015))), 0.005)
+
+    def test_tracked_beats_requires_all_three_and_fuse_falls_back_on_split(self):
+        a = [1.0 + 0.6 * i for i in range(8)]
+        b = [t + 0.20 for t in a]
+        c = [t + 0.40 for t in a]
+        bt = dict(beats=a, downbeats=a[::4])
+        self.assertEqual(a2p.fuse_beats([bt, dict(beats=b, downbeats=b[::4]), dict(beats=c, downbeats=c[::4])]), bt)
+        with tempfile.TemporaryDirectory() as folder:
+            w = Path(folder)
+            a2p.write_json(w / 'beats.json', bt)
+            a2p.write_json(w / 'beats_md.json', dict(beats=b, downbeats=b[::4]))
+            # Without sheet.json, never runs 2-way fusion
+            self.assertEqual(a2p.tracked_beats(w), bt)
+            a2p.write_json(w / 'sheet.json', dict(beats=a, downbeats=a[::4]))
+            self.assertEqual(len(a2p.tracked_beats(w)['beats']), len(a))
+
+
 if __name__ == '__main__':
     unittest.main()

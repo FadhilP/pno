@@ -135,6 +135,49 @@ class StemBassTest(unittest.TestCase):
         line = [(14, 6, 45, ''), (20, 2, 52, ''), (30, 4, 47, ''), (32, 4, 40, '')]
         self.assertEqual(a2p.stem_bass(line, grid()), {1: 45, 2: 45, 3: 40})
 
+    def test_bass_line_keeps_short_notes_and_octave_leaps_without_question_mark(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = work_with(folder, bass=[note(1.0, 36, off=1.10), note(1.25, 48, off=1.75), note(1.75, 36, off=2.25), note(2.25, 36, off=2.75)])
+            marks = [m for *_, m in a2p.bass_line(work, grid())]
+        self.assertTrue(all('?' not in m for m in marks))
+
+
+class PartReadersTest(unittest.TestCase):
+    def test_part_readers_prefers_dt_stem_when_present(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = work_with(folder, bp_guitar=[], dt_guitar=[], bp_synth=[])
+            self.assertEqual(a2p.part_readers(work, 'guitar'), {'d': ['dt_guitar']})
+            self.assertEqual(a2p.part_readers(work, 'strings'), {'b': ['bp_strings']})
+            self.assertEqual(a2p.part_readers(work, 'synth'), {'b': ['bp_synth']})
+            self.assertEqual(a2p.part_readers(work, 'piano'), {'t': ['tk_piano']})
+            a2p.save_notes(work, 'dt_piano', [note(1.0, 60)])
+            self.assertEqual(a2p.part_readers(work, 'piano'), {'t': ['tk_piano'], 'd': ['dt_piano']})
+            # readers_in keeps both tk_piano and dt_piano in s, and P label comes strictly from tk_piano
+            for src in ('tk', 'pt', 'bp', 'dt', 'tk_piano'):
+                a2p.save_notes(work, src, [note(1.0, 60)] if src != 'tk_piano' else [note(2.0, 62)])
+            self.assertEqual(a2p.readers_in(work)['s'][:2], ['tk_piano', 'dt_piano'])
+            shown = [n for n in a2p.view_notes(work, 'mix') if n['show']]
+            by_p = {n['p']: n for n in shown}
+            self.assertEqual(by_p[60]['label'], '')         # dt_piano alone does not set P
+            a2p.save_notes(work, 'tk_piano', [note(1.0, 60)])
+            by_p = {n['p']: n for n in a2p.view_notes(work, 'mix') if n['show']}
+            self.assertEqual(by_p[60]['label'], 'P')
+
+    def test_save_bass_uses_dt_bass_with_octave_snap_without_ms(self):
+        import numpy as np, soundfile as sf
+        t = np.arange(44100 * 3) / 44100
+        tone = (0.5 * np.sin(2 * np.pi * 82.4 * t)).astype(np.float32)
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            sf.write(work / 'src.wav', tone, 44100)
+            sf.write(work / 'bass.wav', tone, 44100)
+            # bp_bass has E2 (40) at 1.03s (lag 0.03 -> 1.00s); dt_bass has E3 (52) at 1.015s (lag 0.0148 -> 1.00s) and G2 (43) at 2.015s
+            a2p.save_notes(work, 'bp_bass', [note(1.03, 40, off=1.63)])
+            a2p.save_notes(work, 'dt_bass', [note(1.015, 52, off=1.615), note(2.015, 43, off=2.615)])
+            a2p.save_bass(work)
+            out = a2p.model_notes(work, 'bass')
+            self.assertEqual([n['p'] for n in out], [40, 43])   # E3 snapped down to bp's E2, G2 kept from dt_bass
+
 
 class SoloTest(unittest.TestCase):
     def test_solo_piano_needs_enough_agreed_notes_and_share(self):
@@ -143,6 +186,43 @@ class SoloTest(unittest.TestCase):
         self.assertTrue(a2p.solo_piano(notes(a2p.SOLO_MIN_NOTES, 0)))
         self.assertTrue(a2p.solo_piano(notes(95, 5)))
         self.assertFalse(a2p.solo_piano(notes(94, 6)))
+
+    def test_solo_piano_uses_stem_levels_when_work_has_stems(self):
+        import numpy as np, soundfile as sf
+        t = np.arange(4410) / 44100
+        tone = (0.5 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+        quiet = np.zeros_like(tone)
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            sf.write(work / 'src.wav', tone, 44100)
+            sf.write(work / 'piano.wav', tone, 44100)
+            for s in ('drums', 'vocals', 'bass', 'guitar', 'other'):
+                sf.write(work / f'{s}.wav', quiet, 44100)
+            self.assertTrue(a2p.solo_piano([{'by': 'pb'}] * 100, work))
+            sf.write(work / 'vocals.wav', 0.5 * tone, 44100)
+            self.assertFalse(a2p.solo_piano([{'by': 'tpb'}] * 200, work))
+
+
+class ChordFramesTest(unittest.TestCase):
+    def test_chord_frames_blends_chords_ss_with_geometric_mean(self):
+        import numpy as np
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            # 10 BTC frames (~0.93s): BTC puts 0.55 on C (idx 1) and 0.45 on Am (idx 54 = 9*6 + 0)
+            btc = np.zeros((10, 170), dtype=np.float16)
+            btc[:, 1] = 0.55            # C major (root 0, kind 1 = '')
+            btc[:, 9 * 14 + 0] = 0.45   # Am (root 9, kind 0 = 'm')
+            np.save(work / 'chords.npy', btc)
+            names, fr_only = a2p.chord_frames(work)
+            self.assertEqual(names[int(fr_only[0].argmax())], 'C')
+            # SheetSage2 (25 Hz) strongly prefers Am (idx 54) over C (idx 1)
+            ss = np.full((25, len(names)), 1e-4, dtype=np.float16)
+            ss[:, names.index('Am')] = 0.85
+            ss[:, names.index('C')] = 0.10
+            np.save(work / 'chords_ss.npy', ss)
+            _, fr_blend = a2p.chord_frames(work)
+            self.assertEqual(names[int(fr_blend[0].argmax())], 'Am')
+            self.assertAlmostEqual(float(fr_blend[0].sum()), 1.0, places=5)
 
 
 if __name__ == '__main__':

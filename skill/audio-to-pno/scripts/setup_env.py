@@ -15,6 +15,9 @@ MODELS = {      # file: (URL, SHA-256)
     # beat_this puts it in the torch hub cache if a2p.py does not give it this file
     CACHE / 'beat_this-final0.ckpt': ('https://cloud.cp.jku.at/public.php/dav/files/7ik4RrBKTS273gp/final0.ckpt',
                                       '8c328b45f59d8dd3dff219253ff6a8d6482be57d0133a29140e2febbf8eb8331'),
+    # md_beat_this run1 ensemble (CC BY-NC 4.0) for 3-way beat consensus with beat_this and SheetSage2
+    CACHE / 'md_beat_this-run1.ckpt': ('https://github.com/fosfrancesco/md_beat_this/releases/download/v1.0/run1.ckpt',
+                                       '970d40b0b1f834029684c9c19609fa405d1dbb1daabf973d3c4d894776dfd3f0'),
     # the chord model of `roll` (BTC, MIT license), at a fixed commit
     CACHE / 'btc_model_large_voca.pt': ('https://raw.githubusercontent.com/jayg996/BTC-ISMIR19/2682317be668032e6e4b269ded36adaa2ad57df0/test/btc_model_large_voca.pt',
                                         '1673d23f8f9a55ae7f9e8b80a51da616debb22675b8d8b67ea6ce0ef37b0ab51'),
