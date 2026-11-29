@@ -32,7 +32,7 @@ The stages, in order:
 5. **Notes.** `leaf_notes` makes the raw notes of each written note, with grace notes and notes after. The velocity comes from `Analysis::velocity`, before any timing change.
 6. **Ties.** `join_ties` joins tied notes.
 7. **Figures.** `play_figure` plays ornaments and tremolos. Each ornament note after the first is softer.
-8. **Timing.** `timed` adds the attack offsets, spreads arpeggios so that they end on the beat, and, with `--humanize`, changes timing and velocity a little and plays the melody early and louder.
+8. **Timing.** `timed` adds the attack offsets, spreads arpeggios so that they end on the beat (each step 40 ms plus 6 ms a semitone, at most 130 ms), and, with `--humanize`, changes timing and velocity a little and plays the melody early and louder. Below mf (68), the velocity changes of `--humanize` and `--phrase` are in proportion to the velocity, down to half (`at_level`).
 9. **Overlaps.** `remove_overlaps` merges two strikes of one key that are very near, and else cuts the earlier note just before the next one.
 10. **Pedal.** The pedal lanes become CC 64 events, with a short gap at each pedal change.
 11. **Tail.** For audio and video, the release time of the last notes is added, because sfizz stops at the end of the MIDI.
@@ -43,7 +43,7 @@ A format 1 file with three tracks: a conductor track (tempo and time signatures)
 
 ## Audio (`audio.rs`)
 
-`render` writes the MIDI to a temporary file and runs `sfizz_render` with the SFZ instrument (`PNO_SFIZZ`, else the `PATH`). It normalizes the WAV so that the loudest point is at -1 dBFS, and it converts other formats with ffmpeg (`PNO_FFMPEG`).
+`render` writes the MIDI to a temporary file and runs `sfizz_render` with the SFZ instrument (`PNO_SFIZZ`, else the `PATH`). `level` measures the loudness with ffmpeg's `ebur128` filter and sets it to -16 LUFS, with `alimiter` below -1.5 dBFS (at most 8 dB of limiting, so a sparse piece can stay below -16 LUFS). `trim` cuts the silence at the end. It converts other formats with ffmpeg (`PNO_FFMPEG`).
 
 ## Video (`video.rs`)
 

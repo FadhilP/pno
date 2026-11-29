@@ -9,15 +9,7 @@ This skill gives evidence and checks. It does not convert audio to a score in on
 
 `pno a2p` supplies what you cannot get by ear: the notes that the note models hear, the bar grid, the loudness of any pitch through time, and a comparison of your score with the recording. Read the `pno` skill first; you write and edit the score with it.
 
-The trust levels in this file ("9 of 10 were true") come from tests on recordings with known notes: rendered piano and ensemble clips, solo singing, two real songs and 24 pop songs (62 to 182 BPM). `docs/audio-to-pno.md` in the pno repository has the test details.
-
-## Setup
-
-`pno a2p` sets itself up on its first run, and again after a `pno` update that changes the setup. It makes a venv in `~/.cache/audio-to-pno/venv` with `python` from the PATH (or `PNO_PYTHON`; tested with Python 3.10). With an NVIDIA GPU (`nvidia-smi` on the PATH) whose driver supports CUDA 13.0 (12.6 for a card older than RTX 50) it installs a CUDA build of torch, and `prepare` runs on the GPU; with an older driver it installs the CPU build and says so. The venv takes 1.3 GB (3.8 GB with CUDA), and the setup and the first `prepare` download about 4.7 GB of models. The weights of `md_beat_this` (step `beats`) and the sheet-music model (step `sheet`) are for non-commercial use only (CC BY-NC 4.0).
-
-Step `ms` runs MuScriptor large, a note model of many instruments (code MIT; weights CC BY-NC 4.0 with conditions of use: non-commercial use only, and you must have the rights to the music that you transcribe). It needs an NVIDIA GPU with 12 GB of memory and a Hugging Face login. Before the first `prepare`, the user accepts the license at https://huggingface.co/MuScriptor/muscriptor-large (access is given at once) and runs `~/.cache/audio-to-pno/venv/Scripts/hf auth login` (`bin/hf` on Linux and macOS) one time, or sets `HF_TOKEN`. The weights (5.5 GB) download on the first `prepare`. Without the login or the GPU, `prepare` goes on without step `ms`.
-
-These programs must be installed: `ffmpeg`, `pno`, MuseScore (PDF, `render`, `compare`) and sfizz (the video). If `sfizz_render` is not on the PATH, set `PNO_SFIZZ` to its path.
+The trust levels in this file ("9 of 10 were true") come from tests on recordings with known notes. `docs/audio-to-pno.md` in the pno repository has the test details. `setup.md` in this skill folder tells how `pno a2p` sets itself up (GPU, the Hugging Face login of step `ms`, the programs it needs) and how to update a work folder that an older version made.
 
 ```
 A2P="pno a2p -w work"
@@ -46,23 +38,22 @@ What the later steps read:
 | `strings`, `brass`, `woodwinds`, `organ`, `synth` | Layers of the mix. Step 3 tells how far to trust them. |
 | `sheet.json` | The sheet-music model (SheetSage2-Refined) on `src.wav`: the sung melody, the bars, the sections and the keys |
 | `dt.json` | A fourth note model (dettato) on `backing.wav` |
-| `ms.json` | MuScriptor on `src.wav`: the notes of each instrument. No file for solo piano (`piano.wav` RMS >= 90% of the mix and every other stem below 20%) |
+| `ms.json` | MuScriptor on `src.wav`: the notes of each instrument. No file for solo piano |
 | `drums.json` | Kick, snare and hi-hat hits of the drum stem; `drums` prints them |
 
-`tune`, `grid` and `roll` use `sheet.json` and `dt.json` for marks and lines. The `mix` view of `roll` and `raw` merges the notes of `ms.json`, `dt.json` and the stems with the three note models. Transkun and dettato read the piano stem (`P` comes strictly from Transkun), basic-pitch reads the organ stem, and dettato reads the guitar, strings, brass, woodwinds, synth and bass stems (basic-pitch there when `step dt` did not run).
-
-A part can be in another stem than its name: on a test song (piano and voice) the instrument of the intro was in `other` and `brass`, not in `piano`.
+A part can be in another stem than its name (an intro instrument was in `other` and `brass`, not in `piano`).
 
 The report tells you what the recording is. Do not trust the title, and do not use notes, key or tempo that you remember for a song.
 
 - **Stems:** a drum or vocal stem near 0% means that part is absent; it does not mean solo piano. A bass stem of about 10% or more means a bass instrument: read its line with `bass` (step 3). A vocal stem of about 10% or more means the melody is sung: read it with `tune` (step 3). A layer near 0% (`silent` in `stems play`) means that the instrument does not play.
 - **`notes`:** the note count of each model, and of each group of models that agree on a note. `t` is Transkun (a piano model), `p` is the first piano model, `b` is basic-pitch (sustained notes).
-- **"Transkun has N% of the notes that pt and bp agree on":** less than 88% was never solo piano in the tests. Solo piano had 88% or more (5 of 19 solo piano tests less than 95%). Other recordings had 94% or less, but 11 of 164 short pop clips had 95% or more, 7 of them where pt and bp agreed on 22 notes or fewer (`tpb` and `pb` in the `notes:` line; the solo piano tests had 142 or more). From 88%, the other lines and the user decide.
+- **"Transkun has N% of the notes that pt and bp agree on":** less than 88% was never solo piano. Solo piano had 88% or more, but some short pop clips had 95% or more, mostly where pt and bp agreed on 22 notes or fewer (`tpb` and `pb` in the `notes:` line; solo piano had 142 or more). From 88%, the other lines and the user decide.
+- **`solo piano: MuScriptor does not run`** in `work/prepare.log` (`grep "solo piano" work/prepare.log`): step `ms` found solo piano by the stems (the piano stem 90% or more of the mix, each other stem below 20%). It was right on 19 of 19 solo piano tests and called no band recording of 262 solo piano. Without that line (no GPU, or step `ms` failed), decide by the lines above.
 - **"N% of the bp notes repeat a pitch within 0.25 s":** a piano gives less than 10%. A high value (30%) means sustained or tremolo instruments.
-- **`stems play`:** the times in seconds where each stem is above -40 dB of the top of the mix (1 s frames): the voice start, where the drums come in and go out, the form. `the mix fades out from A s to B s`: the song ends with a fade. `$A2P levels` prints these lines again, also for a folder made before them.
-- **`tuning`:** the instruments (`backing`) and the voice in cents from A440 (right within 2 cents on shifted audio). `tune` corrects the voice for it. A recording 10 cents or more off A440 is resampled to A440 before the models run, and the report says `the recording is N cents from A440`: then the tempo of `src.wav` is up to 3% off that of the recording. A recording near ±50 cents is between two semitones: the key can come out one semitone off, so tell the user.
+- **`stems play`:** the times in seconds where each stem is above -40 dB of the top of the mix (1 s frames): the voice start, where the drums come in and go out, the form. `the mix fades out from A s to B s`: the song ends with a fade. `$A2P levels` without bars prints these lines again.
+- **`tuning`:** the instruments (`backing`) and the voice in cents from A440. `tune` corrects the voice for it. A recording 10 cents or more off A440 is resampled to A440 before the models run, and the report says `the recording is N cents from A440`: then the tempo of `src.wav` is up to 3% off that of the recording. A recording near ±50 cents is between two semitones: the key can come out one semitone off, so tell the user.
 
-Decide now if the recording is solo piano. If you are not sure, ask the user. For solo piano, give `--view piano` to each `roll` and `raw` (steps 3 and 4).
+Decide now if the recording is solo piano. If you are not sure, ask the user. For solo piano, give `--view piano` to each `roll`, `raw` and `section` (steps 3 and 4).
 
 ### 2. Fix the grid before any note
 
@@ -71,13 +62,13 @@ Decide now if the recording is solo piano. If you are not sure, ask the user. Fo
 **1. Which grid.**
 
 - `steady`: use `--constant`.
-- The tempo changes: use the tracked grid, also when the line names only one or two bars and the `drift` lines of the constant grid look flatter. In songs where only single bars were far from the constant grid, the tracked grid was nearer the annotated beats in 5 and the constant grid in 2, the same in the rest.
-- `only the first or last 8 bars are far` (an intro or an ending): no verdict. In 6 test songs both grids were near the annotated beats (beat F .975 to .999; tracked nearer in 3, constant in 2). Choose by the `drift` lines.
+- The tempo changes: use the tracked grid, also when the line names only one or two bars and the `drift` lines of the constant grid look flatter.
+- `only the first or last 8 bars are far` (an intro or an ending): no verdict. Choose by the `drift` lines.
 - `the tracker missed N beats`: look at those bars in step 3.
-- `drum fit` (with drums): a third grid, from the beat of the drum hits at the phase of the note onsets. For each grid it gives the median offset of the strong drum hits and of the note onsets from the sixteenths (`drums/notes` in ms). `--constant` saves the drum fit when both offsets are smaller than for the constant grid, and says which grid it saves. Against the annotated beats of 22 songs, the saved grid was never farther than the constant grid. With swing, or drums in another subdivision than the notes, the fit is not chosen.
+- `drum fit` (with drums): a third grid, from the beat of the drum hits at the phase of the note onsets. For each grid it gives the median offset of the strong drum hits and of the note onsets from the sixteenths (`drums/notes` in ms). `--constant` saves the drum fit when both offsets are smaller than for the constant grid, and says which grid it saves. The saved grid was never farther from the true beats than the constant grid. With swing, or drums in another subdivision than the notes, the fit is not chosen.
 - `drift`: the mean offset of the drum onsets and of the `other4` onsets from the sixteenths of each grid, for each 8 bars (+ = the onsets are after the grid). `other4` is the other stem of demucs (`grid` was tuned on it), with the guitar and the piano; it also covers parts without drums. Use the grid whose values stay near one number through the song. Values that grow or fall mean a wrong beat. A value wraps at half a sixteenth.
 
-**2. Beat level.** The tracker often finds a beat that is two, three or four times too fast or too slow (in half of the rendered test clips), so its tempo is not proof. Take the beat for which the fastest regular notes are sixteenths: in the `onset lock` line, the last division with a high value, before the values fall, gives them. The note value of the beat comes from them, not from the tempo: a quarter of 0.36 s with sixteenths (6/4 at 164) is correct. Only when two levels fit, prefer a beat of 0.4 to 1.0 s.
+**2. Beat level.** The tracker often finds a beat that is two, three or four times too fast or too slow, so its tempo is not proof. Take the beat for which the fastest regular notes are sixteenths: in the `onset lock` line, the last division with a high value, before the values fall, gives them. The note value of the beat comes from them, not from the tempo: a quarter of 0.36 s with sixteenths (6/4 at 164) is correct. Only when two levels fit, prefer a beat of 0.4 to 1.0 s.
 
 | `onset lock` values | Give |
 |---|---|
@@ -90,18 +81,18 @@ Decide now if the recording is solo piano. If you are not sure, ask the user. Fo
 
 - At a dotted-quarter beat, 6 is the sixteenths and 12 the 32nd notes: a high value at 12 means that the beat is the dotted half of 6/4 or 3/4.
 - `the tracker changed between two beat levels`: the grid has the faster level.
-- **Two beat levels** (`the grid has two beat levels`): in the bars that the line names, the beat is half or double the beat of the other bars, so the bar lines are wrong in one part. The constant grid, `backbeat` and `shift` lines do not hold for such a grid. Do not edit `beats.json` or `grid.json`. `level=` fields and `--constant` do not help: a level field acts on all beats, and the constant grid is fitted to both levels. Take the beat from this step and from the tracked downbeats (the bar length divided by the beats in a bar), and give it in seconds: `--set beat=0.45`. The grid then keeps that beat through the song, and the line must be gone. `grid` does not keep fields: give `beat=` in each later `grid` command, with the other fields. On 4 test songs with two levels, `beat=` gave one level.
+- **Two beat levels** (`the grid has two beat levels`): in the bars that the line names, the beat is half or double the beat of the other bars, so the bar lines are wrong in one part. The constant grid, `backbeat` and `shift` lines do not hold for such a grid. Do not edit `beats.json` or `grid.json`. `level=` fields and `--constant` do not help: a level field acts on all beats, and the constant grid is fitted to both levels. Take the beat from this step and from the tracked downbeats (the bar length divided by the beats in a bar), and give it in seconds: `--set beat=0.45`. The grid then keeps that beat through the song, and the line must be gone. `grid` does not keep fields: give `beat=` in each later `grid` command, with the other fields.
 - Two levels can both be correct (4/4 at 150 with eighths, or at 75 with sixteenths). Tell the user which you used.
 
 **3. Bar length and bar 1.** `--set beats_per_bar=4` changes the bar length. `--set shift=1` starts bar 1 one beat later (`shift=-1`: earlier). Shift when less than 80% of the tracked downbeats agree (in `grid` without fields; with fields, the value is the share of the tracked downbeats on the new bar lines), or when `roll` shows the bass after slot 0. Do not use a pickup bar while you work: if the music starts before a downbeat, bar 1 starts with rests. You can change it to a pickup bar after the last check. These lines help:
 
 - **`backbeat`** counts the kick and snare hits on each beat of the bar (`2:0/15`: beat 2 has 0 kicks and 15 snares). There is no verdict for an odd number of beats in a bar.
-  - `the snare is on beats 2 and 4`: the bars start right, or two beats off. This verdict was right in all 20 test songs with known bars where it came. The drums do not tell beat 1 from beat 3 (the kick was stronger on beat 3 in 6 of 22 songs): take that from the tracked downbeats, the bass and `chord change`.
+  - `the snare is on beats 2 and 4`: the bars start right, or two beats off. This verdict was always right in the tests. The drums do not tell beat 1 from beat 3 (the kick can be stronger on beat 3): take that from the tracked downbeats, the bass and `chord change`.
   - `the snare is on beats 1 and 3`: give `shift=1` or `shift=-1`. It is rare (once, in a song with swing): confirm it with `roll`.
   - `the snare is on beat N only`: the beat can be two times too fast (`level=half`), or the drums play half time.
   - `the snare is between the beats`: `level=double`.
-- **`chord change`** gives how much the chords change at each beat of the bar (`1:.57 2:.19 3:.71 4:.23`). When another beat changes clearly more than beat 1, the line names it and the `shift` that moves bar 1 there. With the bars two beats off, it named the right beat in all 25 test songs. A song whose chords change on each beat or anticipate the bar gives a weak line: confirm a shift with `roll`.
-- **`sheet model`** gives the bars of the sheet-music model against the grid: its beat in grid beats, its meters, where its bar lines are (`97% on a bar line, 2% on beat 2`), and its bars of another meter. It finds the true bar lines and 6/8 more often than the tracker, but it added 3/4 bars in one 4/4 song, and gave a bar two times too short or too long in 2 of 8 rendered 4/4 clips. Do not change the grid on this line alone. Use it as one more vote: most of its bar lines on beat 3 supports a `shift`, its meter can confirm the bar length from `onset lock`, and look at its bars of another meter with `roll`, as at the found bars.
+- **`chord change`** gives how much the chords change at each beat of the bar (`1:.57 2:.19 3:.71 4:.23`). When another beat changes clearly more than beat 1, the line names it and the `shift` that moves bar 1 there. With the bars two beats off, it always named the right beat in the tests. A song whose chords change on each beat or anticipate the bar gives a weak line: confirm a shift with `roll`.
+- **`sheet model`** gives the bars of the sheet-music model against the grid: its beat in grid beats, its meters, where its bar lines are (`97% on a bar line, 2% on beat 2`), and its bars of another meter. It finds the true bar lines and 6/8 more often than the tracker, but it can add bars of another meter, or give a bar two times too short or too long. Do not change the grid on this line alone. Use it as one more vote: most of its bar lines on beat 3 supports a `shift`, its meter can confirm the bar length from `onset lock`, and look at its bars of another meter with `roll`, as at the found bars.
 - **`lead starts at 1.2 s, 1 bar before bar 1`:** a stem plays before bar 1, often an intro that the note models do not hear (the voice or the drums alone). Give the `shift` that the line prints, so that bar 1 starts before the music. Check with `levels` that it is music and not noise (a stem near -40 dB for a long time is noise).
 
 **4. Bars of another length.** The line `bars of another length` means that the tracked downbeats moved to another beat, and the grid has one shorter or longer bar there. The bar is the right one in about 6 of 10 cases, and at most one bar off in 8 of 10. Look at 3 bars to each side with `roll`: after the right bar, the bass is at slot 0 and the chords change at bar starts.
@@ -117,18 +108,21 @@ Confirm with `roll` on some bars at the start, the middle and the end: bass note
 ### 3. Read the evidence
 
 ```
+$A2P section 1-16         # one view of the bars: the levels of the stems that play, the roll lines, and under each bar the tune (T), the bass (B), the drums (D) and the notes of each stem that plays
 $A2P roll 1-16            # one line for each bar: chord, bass note, low notes, high notes
 $A2P roll 1-16 --view piano   # solo piano: only the notes that Transkun has
 $A2P raw 12-13 --lo A4    # the same notes with exact beat positions and velocities, re-onsets not merged; --min-velocity 40 (the default) hides softer notes
-$A2P peek 28 G5,B5,E6     # loudness of pitches through time; use it when the models disagree
+$A2P peek 28 G5,B5,E6     # loudness of pitches through time, one character for each slot (--fine: each 1/8 beat); use it when the models disagree
 $A2P peek 14 D3,D4 --stem lead   # the same in one stem: lead, vocals, bass, other, drums, guitar, piano, strings, brass, woodwinds, organ, synth or backing
-$A2P roll 10-13 --stem piano  # all notes of one instrument: piano (Transkun), guitar/strings/brass/woodwinds (dettato where step dt ran, else basic-pitch), organ/synth (basic-pitch); also for raw
+$A2P roll 10-13 --stem piano  # all notes of one instrument: piano (Transkun and dettato), guitar/strings/brass/woodwinds/synth (dettato where step dt ran, else basic-pitch), organ (basic-pitch); also for raw
 $A2P roll 9-12 --beats    # also the chord of each beat
 $A2P levels 1-16          # the level of each stem and of the mix in each bar
 $A2P bass 1-16            # the bass line of the bass stem
 $A2P drums 1-16           # the kick, snare and hi-hat slots of each bar
 $A2P tune                 # the sung tune; also writes work/tune.json, a draft melody
 ```
+
+Read a section with `section` first: one command gives what `levels`, `roll`, `tune`, `bass`, `drums` and `roll --stem` give for its bars, in the formats below. Its stem lines use the `all` view of each stem above -40 dB in the bars (`--no-stems` leaves them out). It does not give the `=N`, `inst`, `sheet` and `played` lines of `tune` or the `--beats` line: run `tune` and `roll --beats` for them.
 
 A parallel phrase or bar, in this file, is the same phrase sung again, or played by an instrument (an intro or an outro often plays the tune). Read an unclear bar together with the bar that repeats it: a strong note that repeats in parallel bars is real.
 
@@ -140,49 +134,47 @@ A parallel phrase or bar, in this file, is the same phrase sung again, or played
 - **`A/B`:** the bass stem holds B through half the bar or more, and B is not the root (only in bars without `>`). That B was the true bass in about 5 of 6 bars. The root is right in about 9 of 10 bars where B is a chord tone (an inversion), and in 2 of 3 where it is not: there, read the notes, because the chord can be another one over the bass.
 - **`E3`, the bass field:** the note of the bass stem at the start of the bar: the first note that starts in beat 1, else a note held from the bar before (a pushed bass), else the first note that starts in the bar. Where the stem is silent (solo piano, a bar where the bass rests), it is the lowest shown note that starts in beat 1, and `-` when there is none. It has the right note name in more than 9 of 10 bars, and the right octave in about 9 of 10.
 - **A note** is `slot:pitch/length` in sixteenths. `!` marks a strong note. `xN` marks N fast re-onsets of one pitch (3 or more): one sustained or tremolo note, usually of the melody instrument.
-- **The letters** are the readers that have the note: `t` Transkun, `p` the first piano model, `b` basic-pitch, `m` MuScriptor, `s` a reader of a stem (Transkun on `piano.wav`, basic-pitch on the organ and synth stems, dettato on the guitar, strings, brass and woodwinds stems), `d` dettato. No letters: every reader of the view has the note (all six in the `mix` view of a folder with `ms.json` and `dt.json`); that note is the most certain. In the `mix` view of 24 pop songs, 9 of 10 notes with all six letters were true, 3 of 4 with `m`, `s` and `d`, 6 of 10 with `s` and `d` but no `m`, half with `m` and `d` but no `s`, 1 of 3 with `m` and `s` but no `d`, and 1 of 4 with `t` and `p` but fewer than two of `m`, `s` and `d`. The piano view has only `t`, `p` and `b`.
-- **`?` after a note:** the fourth note model (dettato) does not have it (in the `mix` and `all` views: the note has no `d`). In the `mix` view of 24 pop songs, about 4 in 10 of these notes were true, against 7 in 10 of the other shown notes. Confirm a `?` note with `peek` or a parallel bar before you write it. Without `dt.json` (a folder made before step `dt`) and with `--stem`, there is no `?`.
-- **`P` after the letters** (uppercase; `0:C5/4P` is a note that every reader has, with `P`; `roll` and `raw`, views `mix` and `all`): Transkun has the note in the piano stem. In the `mix` view of 24 pop songs, 5 of 6 `P` notes were piano notes, and 6 of 7 shown piano notes had `P`, so a note without `P` can be a piano note. In songs without a piano, 2% of the shown notes had `P` (8.5% in one song): check the piano stem in `levels` first. Only notes from E2 that the `mix` view shows get `P`. No other instrument has a label (a guitar label was right for 6 of 10 notes at best): use `--stem`.
+- **The letters** are the readers that have the note: `t` Transkun, `p` the first piano model, `b` basic-pitch, `m` MuScriptor, `s` a reader of a stem (Transkun and dettato on `piano.wav`, basic-pitch on the organ stem, dettato on the guitar, strings, brass, woodwinds and synth stems, basic-pitch there when step `dt` did not run), `d` dettato. No letters: every reader of the view has the note (all six in the `mix` view of a folder with `ms.json` and `dt.json`); that note is the most certain. True notes in the `mix` view: all six letters 9 of 10; `m`, `s` and `d` 3 of 4; `s` and `d` without `m` 6 of 10; `m` and `d` without `s` half; `m` and `s` without `d` 1 of 3; `t` and `p` with fewer than two of `m`, `s` and `d` 1 of 4. The piano view has only `t`, `p` and `b`.
+- **`?` after a note:** the fourth note model (dettato) does not have it (in the `mix` and `all` views: the note has no `d`). About 4 in 10 of these notes are true (7 in 10 of the other shown notes). Confirm a `?` note with `peek` or a parallel bar before you write it. Without `dt.json` and with `--stem`, there is no `?`.
+- **`P` after the letters** (uppercase; `0:C5/4P` is a note that every reader has, with `P`; `roll` and `raw`, views `mix` and `all`): Transkun has the note in the piano stem. 5 of 6 `P` notes are piano notes, and 1 in 7 shown piano notes has no `P`. In songs without a piano, a few notes get `P`: check the piano stem in `levels` first. Only notes from E2 that the `mix` view shows get `P`. No other instrument has a label: use `--stem`.
 - **`+5`** counts the hidden notes of the bar. `--view all` shows them. In `raw` it also counts the notes below `--min-velocity` (default 40); `--min-velocity 0` shows them. MuScriptor gives no level: in `raw`, a note that only it has is `a0`.
-- **`--beats`** adds a line under each bar: `beats | 1 G .58 (C .37) | 2 C .95 | ...`, the chord of each beat with its probability, and the second chord when it has 0.2 or more. Use it where the bar chord has `?` or `>`, or where the harmony moves inside the bar. The root of the first chord was right on 88% of the beats. Where a second chord shows (1 beat in 6), the first was right in 6 of 10, the second in 4 of 10, and one of the two in 86%.
+- **`--beats`** adds a line under each bar: `beats | 1 G .58 (C .37) | 2 C .95 | ...`, the chord of each beat with its probability, and the second chord when it has 0.2 or more. Use it where the bar chord has `?` or `>`, or where the harmony moves inside the bar. The root of the first chord is right on about 9 of 10 beats. Where a second chord shows, the first is right in 6 of 10 and the second in 4 of 10: decide between them with the notes.
 
 #### How far to trust each source
 
 | Source | Trust | Use |
 |---|---|---|
 | Solo piano, `--view piano` (the notes that Transkun has) | 99% of the true notes, and 98% to 100% of them true. A note without `t` is false in 9 of 10 cases. | Transcribe from it. Velocities and lengths are from Transkun; a length is the key release, so with the pedal down the sound is longer. |
-| Other recordings, the default view `mix` | It shows the notes that two of `m`, `s` and `d` have, or both `t` and `p`. In 24 pop songs (not used to choose this rule) 2 of 3 shown notes from E2 up were true, and they were half of the notes of the accompaniment (all instruments but the drums, the bass and the voices), against 6 of 10 and 1 of 4 for the view before. Without `ms.json`, `dt.json` or the notes of the stem readers (no GPU or Hugging Face login for MuScriptor, a failed step, solo piano), it also shows the notes of two of `t`, `p` and `b` and each note of 0.25 s or longer that `b` has without `t` and `p`: 6 of 10 shown notes true, and half of the accompaniment without `ms.json`, 41% without `dt.json`, 28% without both. | Confirm the tune with `peek` and parallel bars. Use `--view all` for a bar where the tune or the bass is absent. |
-| The chord (from `backing.wav`, not from the shown notes) | Root and triad right about 6 of 7 times in pop songs, 19 of 20 for solo piano and rendered ensembles. Without `?`: the right root in more than 9 of 10 bars, and in 4 of 5 where the bass field has a different note (an inversion or a passing note). With `?` (about 1 bar in 8): the right root in about half of the bars, 2 of 3 where the bass field has the same note. | Confirm a `?` chord with the notes and the parallel bars. |
+| Other recordings, the default view `mix` | It shows the notes that two of `m`, `s` and `d` have, or both `t` and `p`. 2 of 3 shown notes from E2 up are true, and they are half of the notes of the accompaniment (all instruments but the drums, the bass and the voices). Without `ms.json`, `dt.json` or the notes of the stem readers (no GPU or Hugging Face login for MuScriptor, a failed step, solo piano), it also shows the notes of two of `t`, `p` and `b` and each note of 0.25 s or longer that `b` has without `t` and `p`: 6 of 10 shown notes true, and fewer notes of the accompaniment (about a third without both `ms.json` and `dt.json`). | Confirm the tune with `peek` and parallel bars. Use `--view all` for a bar where the tune or the bass is absent. |
+| The chord (from `backing.wav`, not from the shown notes) | Root and triad right about 6 of 7 times in pop songs (19 of 20 for solo piano). Without `?`: the right root in more than 9 of 10 bars (4 of 5 where the bass field has another note). With `?` (about 1 bar in 8): the right root in about half of the bars, 2 of 3 where the bass field has the same note. | Confirm a `?` chord with the notes and the parallel bars. |
 | Velocities | From the piano models only. A value with `a` in `raw`, such as `(a43)`, is the level of another reader: a basic-pitch amplitude, or a velocity of Transkun on the piano stem or of dettato. | Do not use an `a` value for dynamics. |
 | Octaves | Octave errors are common, and the harmonics of a loud bass note show as notes. | For the octave of a low voice, use `peek --stem lead`: in the mix the instruments hide it, and in `lead.wav` the sung pitch is louder than the octave below. `--stem bass` does the same for the bass. |
 
-**One instrument: `--stem`** (`roll` and `raw`). Use it to list the layers of a section (`arranging.md`): the piano figure, the guitar riff, a string pad, a horn line, and where each plays. It shows all notes of one model on that stem, each onset as a note (no `xN`), and no notes where the stem is below -40 dB. For a folder made before this feature, run `$A2P step parts`.
+**One instrument: `--stem`** (`roll` and `raw`). Use it to list the layers of a section (`arranging.md`): the piano figure, the guitar riff, a string pad, a horn line, and where each plays. It shows all notes of one model on that stem, each onset as a note (no `xN`), and no notes where the stem is below -40 dB.
 
-- **`piano`:** about 4 of 5 notes true, and about 4 of 5 piano notes found (F .81, against .55 for the `t` notes of `roll`). In 3 of 11 songs it was below .7.
-- **`guitar`:** about 4 of 10 notes true, and 4 of 10 guitar notes found (F .39). Strummed chords give many false notes. Use it for the rhythm and register of a riff, and confirm the pitches with `peek --stem guitar`.
+- **`piano`:** about 4 of 5 notes true, and about 4 of 5 piano notes found, more than the `t` notes of `roll`; much less in some songs.
+- **`guitar`:** about 4 of 10 notes true, and 4 of 10 guitar notes found. Strummed chords give many false notes. Use it for the rhythm and register of a riff, and confirm the pitches with `peek --stem guitar`.
 - **Where the instrument does not play,** the stem is usually below -60 dB and gives almost no notes.
-- **`strings`, `brass`, `woodwinds`, `organ`, `synth`:** trust them for when the instrument plays, its register and its rhythm, not for its pitches. F: strings .27, brass .55, woodwinds .66, organ .14, synth .30; brass and woodwinds rest on few songs (5 and 3), so take their numbers as weak. Confirm each pitch with `peek --stem`. `strings` misses quiet string parts, and it failed on 2 of 11 songs (silent, or full of other instruments).
+- **`strings`, `brass`, `woodwinds`, `organ`, `synth`:** trust them for when the instrument plays, its register and its rhythm, not for its pitches. Their pitches are poor: worst for organ and strings, best for woodwinds and brass. Confirm each pitch with `peek --stem`. `strings` misses quiet string parts, and it can fail on a song (silent, or full of other instruments).
 
-**Levels: `levels`.** The level of each stem and of the mix in each bar, in dB below the top of the mix (`-` = below -60 dB: silent). Use it for the form (where the drums stop, where the voice comes in) and the dynamics: the texture of the piano follows the loudness of the mix. Without `grid.json` it gives one row for each 4 s. `lead` is the lead voice; `vocals` has all the voices, also backing voices and a choir that `lead` can leave out. A stem above -40 dB means that its instrument plays:
+**Levels: `levels`.** The level of each stem and of the mix in each bar, in dB below the top of the mix (`-` = below -60 dB: silent). Use it for the form (where the drums stop, where the voice comes in) and the dynamics: the texture of the piano follows the loudness of the mix. Without `grid.json` it gives one row for each 4 s. `lead` is the lead voice; `vocals` has all the voices, also backing voices and a choir that `lead` can leave out. A stem above -40 dB means that its instrument plays, with these limits:
 
-| Stem | Seconds above -40 dB where the instrument plays / does not play | Read |
-|---|---|---|
-| `guitar`, `piano` | .99 / about .12 (bleed) | Plays |
-| `brass`, `woodwinds`, `synth`, `organ` | .86 to .95 / .05 to .18 | Plays; `woodwinds` and `synth` can miss a quiet part |
-| `strings` | .84 / .22 | Strings in 9 of 11 songs; in the other 2 it was loud where no strings played. It misses quiet string parts. |
-| `other` | .95 to 1 / .57 to .86 | Also loud where the family does not play |
+- `guitar`, `piano`: some bleed where the instrument does not play.
+- `brass`, `woodwinds`, `synth`, `organ`: `woodwinds` and `synth` can miss a quiet part.
+- `strings`: in some songs it is loud where no strings play, and it misses quiet string parts.
+- `other`: also loud where the family does not play.
 
 #### The bass line: `bass`
 
 `$A2P bass 1-16` prints the notes of the bass stem in the `tune` format (`~` as there). When the bass stem is silent it stops with "the bass stem is silent": read the bass from `roll`.
 
-- With `ms.json`, it matches the true bass line in the right slot with a pitch-class F of .84 (24 pop songs; F weighs missed and false notes together). Without it (solo piano, no GPU), about 7 of 10 are a bass note within one sixteenth, and its onsets are often one slot late: prefer the beat.
+- It is mostly right in pitch class and slot, with or without `ms.json` (without it, dettato reads the bass stem). Without both `ms.json` and `dt.json`, about 7 of 10 notes are a bass note within one sixteenth, and its onsets are often one slot late: prefer the beat.
 - A long note can show as some short notes of one pitch.
 - Low `roll` notes that are not in this line are mostly chord notes: only half of the `roll` notes below E3 were bass notes.
 
 #### The drums: `drums`
 
-`$A2P drums 1-16` prints the slots of the kick (`K`), snare (`S`) and hi-hat (`H`) hits in each bar. Use it for the rhythm of a bar: the kick slots often match the bass and the left-hand rhythm, and the snare marks the backbeat. In 24 pop songs about 9 of 10 kick hits, and 7 of 10 snare and hi-hat hits, were right (found and true). It shows no toms or cymbals. Without `drums.json` (a folder made before step `drumparts`), run `$A2P step drumparts`.
+`$A2P drums 1-16` prints the slots of the kick (`K`), snare (`S`) and hi-hat (`H`) hits in each bar. Use it for the rhythm of a bar: the kick slots often match the bass and the left-hand rhythm, and the snare marks the backbeat. About 9 of 10 kick hits, and 8 of 10 snare and hi-hat hits, are right (found and true). It shows no toms or cymbals.
 
 #### The sung tune: `tune`
 
@@ -194,14 +186,14 @@ The note models do not read the vocal stem, so `roll` does not show the voice. `
 |---|---|---|
 | `^` | A scoop: the singer starts one semitone low for up to 0.45 s, or two semitones low for up to 0.33 s, with no new syllable at the step up. The note is written at the start of the scoop, where the beat is. | Keep it at its slot. A real short pickup a step below the next note is also joined and marked `^`: about 1 in 5 `^` notes is one or two slots early, and then the lower note was a real note. Write the lower note at that slot and the main note one slot later only when a parallel phrase has the lower note. |
 | `~` | The onset is late in its slot, so it can belong to the next slot. | Decide the slot with the parallel phrase. Without one, prefer the beat or the eighth position. |
-| `+` or `-` | The steady part is 45 cents or more above or below the written pitch (1 note in 10). 6 of 10 of them are not the written pitch, usually the semitone in the direction of the mark. | Choose between the written pitch and the semitone above (`+`) or below (`-`) with the chord of the bar and the parallel phrase. |
+| `+` or `-` | The steady part is 45 cents or more above or below the written pitch. 6 of 10 of them are not the written pitch, usually the semitone in the direction of the mark. | Choose between the written pitch and the semitone above (`+`) or below (`-`) with the chord of the bar and the parallel phrase. |
 | `?` | Doubtful: shorter than 0.16 s; or 12 dB or more softer than a note within 1.5 s (a fading end, a breath, bleed); or an octave error (almost no sound at the pitch and much an octave higher); or an octave or more from the reliable notes around it. Less than half are true. | Add a `?` note only when a parallel phrase has it. A `?` note an octave below the line is usually an octave error: write it an octave higher when a parallel phrase agrees. |
-| `s` | The sheet-music model has a sung note of the same pitch class within one slot. 93 to 99 of 100 `s` notes are true, and 3 of 4 of the `?` notes with `s` (on solo singing, 3 of 4 `s` notes). | A note without `s` is not always false (4 to 35 of 100 true in songs, half on solo singing): before you delete one, read it with `--contour` and the parallel phrase. Without `sheet.json` there are no `s` marks. |
+| `s` | The sheet-music model has a sung note of the same pitch class within one slot. About 95 of 100 `s` notes are true, and 3 of 4 of the `?` notes with `s`. | A note without `s` is not always false (up to a third of them are true in songs, half on solo singing): before you delete one, read it with `--contour` and the parallel phrase. Without `sheet.json` there are no `s` marks. |
 
 Lines under a bar:
 
-- **`sheet | 6:E4 11:E4`:** sung notes of the sheet-music model that the line does not have, as slot:pitch. 1 to 4 of 10 were true. In an orchestral song where `tune` found only a third of the sung notes, 7 of 10 were true, but 1 in 3 was in the wrong octave. Add one only with other evidence (`--contour`, a `=` bar).
-- **`played | ...`** under a bar with no sung note: the melody that the sheet-music model hears played there (an intro, a solo). In 2 of 3 songs about 7 of 10 of these notes were in the melody of the agent, in the third almost none: confirm them with `roll`.
+- **`sheet | 6:E4 11:E4`:** sung notes of the sheet-music model that the line does not have, as slot:pitch. 1 to 4 of 10 are true; more where `tune` finds few sung notes, but then often in the wrong octave. Add one only with other evidence (`--contour`, a `=` bar).
+- **`played | ...`** under a bar with no sung note: the melody that the sheet-music model hears played there (an intro, a solo). In some songs most of them are right, in others almost none: confirm them with `roll`.
 - **`=25,41`** after a bar: the voice sings the phrase of the bar again in bars 25 and 41. 19 of 20 of these pairs are true, but `tune` finds only about half of the repeats: a bar without `=` can have one.
   - A note that a `=` bar also has (same pitch, at most one slot away) is true in 9 of 10 cases; a note that no `=` bar has, in less than half. For a `?` note: 7 of 10, and 2 of 10.
   - Do not add a note only because a `=` bar has it: that was right in 4 of 10 cases.
@@ -214,15 +206,15 @@ The first line gives the sung bars, the range, the count of each mark and the co
 
 Rules for the tune:
 
-- About 3 of 4 notes without `?` are the sung note in pitch and slot, and 8 of 10 within one slot; above 135 BPM, about 2 of 3. About 1 in 5 notes without `?` is false. Correct them with the parallel phrase.
+- About 3 of 4 notes without `?` are the sung note in pitch and slot (2 of 3 above 135 BPM), and about 1 in 5 is false. Correct them with the parallel phrase.
 - Above 135 BPM (a sixteenth shorter than 0.11 s), `tune` writes the notes on eighths (even slots): a sung sixteenth there is lost. `bass` stays on sixteenths.
 - A bar with no notes after `|` is not sung. Take the tune there from `roll` (an intro or a solo is often an instrument). The `mix` view can hide an instrument tune and its octaves: read `roll --stem guitar` (or the stem of that instrument) and the `played` line, and give those bars in `played` of `song.json`.
-- Write the syllables as the tune notes. A note shorter than 0.2 s that starts with no new syllable (no `'` at it in `--contour`) is usually a slide or a turn of the singer: it was a real note in 4 of 10 cases (3 of 10 above 135 BPM). Write it as a grace note or leave it out, unless a `=` bar has it. A short note that starts a syllable was real in 6 of 10.
+- Write the syllables as the tune notes. A note shorter than 0.2 s that starts with no new syllable (no `'` at it in `--contour`) is usually a slide or a turn of the singer: it was a real note in 4 of 10 cases. Write it as a grace note or leave it out, unless a `=` bar has it. A short note that starts a syllable was real in 6 of 10.
 - Notes with no gap between them can be one syllable (a melisma): keep the first note and the long ones.
 - `tune` starts a new note at each consonant inside one pitch (a dip in the level above 1 kHz); it finds about 6 of 10 repeated syllables on one pitch. A soft end or a breath gets `?`.
 - Many `?` notes and leaps of a fourth, fifth or octave in one phrase mean backing vocals: follow the lead voice.
 - Some octave errors have no `?`: read the line around each note.
-- Note lengths: about 9 of 10 are right within one sixteenth (RWC and MIR-ST500), with no bias to long or short.
+- Note lengths: about 9 of 10 are right within one sixteenth, with no bias to long or short.
 - The line is in the sung octave. Put the tune where the piano carries it; `--octave 1` prints and saves it one octave higher.
 - **`work/tune.json`** is a draft melody: the notes without `?`, and in a bar where the sheet-music model has sung notes, the notes of that model instead (the `s` notes and the `sheet` line). About 83 of 100 of its notes are true, and it has about 86 of 100 sung notes. Copy it into `song.json` and correct it there. `tune` writes over `tune.json` each time.
 - **`--contour`** adds a line under each bar, `f0 | 0[D4 D4+] 5['. C#4-] 7[B3 A#3 'A3-]`: the pitch of the voice in each slot in 4 steps, as `tune` reads it (corrected for the tuning). `+` or `-` is 30 cents or more above or below, `'` a new syllable (a consonant), `.` no voice. Use it to see what `tune` did with a slide, a scoop, a held note or a repeated syllable before you change a note.
@@ -232,10 +224,12 @@ Rules for the tune:
 
 Find the form first (which bars repeat), then the bass note and chord of each bar, then the melody. Write what you found to `work/song.json` now, before the score. `compare` and `check` test the score against this file, so it must come from the recording and not from the score.
 
+`$A2P song work/song.json --init` writes a draft to start from: the melody of `work/tune.json` (run `tune` first), the sections of `work/sections.json`, and each chord change of the chord model (`roll`), with the bass of `A/B`. It names the bars whose chord has `?`: check them with `roll --beats`. It does not write over a file without `--force`. Correct the draft with what you found.
+
 ```json
 {
   "melody":    {"4:3": "B4", "4:3.5": "B4", "5:1": "C5", "5:2": "B4"},
-  "chords":    {"4": "E G B", "5": "A C E", "5:3": "B D# F# A"},
+  "chords":    {"4": "Em", "5": "Am", "5:3": "B7", "7": "-"},
   "free_bars": "1-4,21,22,39-43",
   "played":    "1-4,13:3-13:4.75",
   "inner":     "14-21",
@@ -248,20 +242,20 @@ A range of `played`, `inner`, `octaves` and the `octave` command is `bar` or `ba
 | Field | Content |
 |---|---|
 | `melody` | The tune as `bar:beat`, in the octave where you will put it, in either hand. |
-| `chords` | The chord of each bar as pitch names, root first. Where the chord changes inside a bar, one entry for each chord: `bar` for the first and `bar:beat` for each change (`"5"` and `"5:3"` above). A chord holds to the next entry of its bar or to the end of the bar, so give each bar its own entry, also when it repeats the chord before. |
+| `chords` | An entry where the chord changes: `bar`, or `bar:beat` inside a bar (`"5"` and `"5:3"` above). A chord holds until the next entry, also into the next bars; `-` is no chord. Give the chord as a symbol (`Em`, `B7`, `F#m7`, `Dsus4`, `Bbmaj7`, `A/B`; one letter alone, such as `E`, is the major triad) or as pitch names, root first (`E G B`). `song` lists a symbol that it does not know. |
 | `free_bars` | Bars (no `:beat`) where a hold or a free figure is intended (intro, ending, a rest bar). |
 | `played` | Ranges where an instrument plays the tune (an intro, a riff, a solo, or riff notes under a held sung note). `song` tests those notes against the note models of the mix and of the stems, in any octave, and not against the voice. |
 | `inner` | Ranges where the tune is intended below the top line (an inner voice or the left hand). `check` does not list those notes as below another note. |
 | `sections` | The form: a name and one bar range for each section of the recording, each name once (`verse 2`, `chorus 2`). `check` then prints a line for each section. |
 
-- **Sections draft:** `grid --set` and `grid --constant` write a draft to `work/sections.json` from the sheet-music model; sections with the same name in a row are one section there. It found 93% of the section starts within 2 s, and 81% of its starts were true. It can join an intro, a verse and a pre-chorus into one `verse`. Correct the names and the starts with `levels` and `roll`, then copy it into `song.json`.
-- **Section keys:** the draft line gives the key of each section as `pno` spells it, such as `verse 1 22-29 (Cm)`: the key signature that the key model of SheetSage2-Refined gives for most of the seconds of the section, and of that signature the major key or its relative minor, whichever lasts longer. For a folder made before this feature, run `$A2P step sheet`, then `grid` again with the same flags as its first run (`--constant`, the same `--set` fields): `grid` does not keep the flags, and other flags write another `grid.json`. Its key signature was right in 82% to 91% of the sections of three test sets, against 64% to 84% for a key profile on the chords, so use it before the `pitch classes` line; the model can know these test songs, so expect less on a new song (about 75% on the clean sets of its paper). The mode is wrong more often (the exact key was right in 72% to 91%): choose between the major key and its relative minor (`E` or `C#m`, the same signature) by the chords and the bass notes in `roll`. Where the signature of a section differs from the main key of the song, the annotated chords agreed with the section key in 55 of 56 cases, and on 2 songs whose MIDI changes key it found each change within about 3 s. Write a change only when `roll` confirms it: the chords of the new key hold for some bars. Then put `@ key=` on the bar where the harmony changes, which can be some bars before or after the start of the draft section.
+- **Sections draft:** `grid --set` and `grid --constant` write a draft to `work/sections.json` from the sheet-music model; sections with the same name in a row are one section there. It finds most section starts within 2 s, but about 1 in 5 of its starts is false. It can join an intro, a verse and a pre-chorus into one `verse`. Correct the names and the starts with `levels` and `roll`, then copy it into `song.json`.
+- **Section keys:** the draft line gives the key of each section as `pno` spells it, such as `verse 1 22-29 (Cm)`: the key signature that the key model of SheetSage2-Refined gives for most of the seconds of the section, and of that signature the major key or its relative minor, whichever lasts longer. Its key signature is right in most sections (about 3 of 4 on a new song), more often than the `pitch classes` line, so use it first. The mode is wrong more often: choose between the major key and its relative minor (`E` or `C#m`, the same signature) by the chords and the bass notes in `roll`. Where the signature of a section differs from the main key of the song, the chords agreed with the section key in almost all tests, and it found each key change within about 3 s. Write a change only when `roll` confirms it: the chords of the new key hold for some bars. Then put `@ key=` on the bar where the harmony changes, which can be some bars before or after the start of the draft section.
 - **Another octave:** to put a part of the tune in another octave than the sung one (a verse an octave below the chorus), run `$A2P octave work/song.json 29:3.5-38 1` (`-1` moves down). It moves every melody note in the ranges but not the `played` notes (it prints how many it kept; move those by hand), and records the move in `octaves` in the file, so that `compare` and `song` test the sung pitch there. Do not change `octaves` by hand. A note that you move by hand is tested at its new pitch.
 
 Then run `$A2P song work/song.json` before you write a note of the score. It tests the file against the recording and prints each finding with its count, as `check` does (all rows in `work/song.txt`):
 
-- entries that are not valid: a bar that the grid does not have, a beat that is not on a sixteenth, a chord tone that is not a pitch name. A melody entry that is not `bar:beat` and a pitch, or an `octaves` entry that is not ranges and a whole number, stops `song`, `compare`, `check` and `octave` with the entries named;
-- bars with no chord: `song` does not test their melody notes;
+- entries that are not valid: a bar that the grid does not have, a beat that is not on a sixteenth, a chord that is not a chord symbol, pitch names or `-`. A melody entry that is not `bar:beat` and a pitch, or an `octaves` entry that is not ranges and a whole number, stops `song`, `compare`, `check` and `octave` with the entries named;
+- bars with no chord (before the first entry, or after `-`): `song` does not test their melody notes;
 - the bars where half or more of the melody notes are outside their chord, as `bar (outside of tested)`;
 - melody notes outside `played` where the voice sings another pitch (`2:2.75 D5<G4`; octaves do not count, so a tune moved with `--octave` passes). It marks about 6 of 100 correct notes, 7 of 10 notes a semitone wrong and 9 of 10 notes a tone wrong. A row is a reason to look, not to change: change the note only when `peek` and a parallel bar agree;
 - melody notes outside `played` where the voice does not sing and no reader of the mix or of a stem has the pitch within one slot (an instrument tune that `roll` does not show: give it in `played`);
@@ -278,7 +272,7 @@ Write `song.pno` with the `pno` skill: `@ key`, `@ time`, a tempo mark, `ped*`, 
 
 - It writes each slot line as the bar cells of the grid and copies the other lines.
 - Marks after the length (`!`, `x4`, model letters, `^`, `?`) are ignored; pno marks in the pitch stay (`0:F#6:v+4(/2`, `0:~A4/4`). A pno mark after the length (`2:D5/2:st`) stops `cells` with the token named.
-- Notes on one slot make a chord, and a note ends where the next one starts. A note longer than the bar goes on with a tie into the next bar of the lane, also a bar that the draft has no line of that lane for.
+- Notes on one slot make a chord: write them as one token, `0:C4+E4+G4/4`, with pno marks in each pitch (`0:C4+E4^m+G4/4`). A note ends where the next one starts. A note longer than the bar goes on with a tie into the next bar of the lane, also a bar that the draft has no line of that lane for.
 - Gaps are rests in `rh` and `lh`, one for each beat or part of a beat, and `_` in the other lanes.
 - Write the lines of a bar together, in bar order.
 
@@ -368,7 +362,7 @@ Known failures:
 - A synth bass can go to the `other` stem. Then the bass field and the `bass` line are poor, and nothing detects it: compare the bass field with the low `roll` notes.
 - Drums can leak into a bass stem with a sparse bass part: then about half of the line is false (the bass field of the bar stays correct).
 - Velocities come from `backing.wav`, so a song with a voice and drums has fewer `!` notes.
-- Bars of another length: no false one in 93 songs with regular bars. `grid` does not find a section in another meter (it finds only the net move: give the section with `bar=A-B:n`), a 2-beat bar when the tracker marks half bars as downbeats, or a change when the tracker keeps its bar phase.
+- Bars of another length: no false one in the tests. `grid` does not find a section in another meter (it finds only the net move: give the section with `bar=A-B:n`), a 2-beat bar when the tracker marks half bars as downbeats, or a change when the tracker keeps its bar phase.
 - Not tested: a pickup, swing, compound meters for `tune`, an upright bass.
 
 Tell the user when a song is outside the tested range.

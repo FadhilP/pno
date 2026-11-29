@@ -1683,24 +1683,35 @@ def bass_line(work, grid):
     return on_grid([(n['on'], n['off'], n['p'], False, False, 0) for n in model_notes(work, 'bass')], grid, weak_s=0, leap=None)
 
 
-def cmd_drums(a):
-    grid = saved_grid(a.work)
-    if not (a.work / 'drums.json').exists():
-        sys.exit('no drums.json: `step drumparts` makes it')
+def drum_bars(work, grid):
+    """{bar: {letter: {slots}}} from drums.json, or {} when absent or silent."""
+    path = work / 'drums.json'
+    if not path.exists():
+        return {}
     bars = {}
     for drum, letter in (('kick', 'K'), ('snare', 'S'), ('hh', 'H')):
-        for t in read_json(a.work / 'drums.json').get(drum, []):
+        for t in read_json(path).get(drum, []):
             slot = int(round(grid.slot(t)))
             if slot >= 0:
                 bar, place = grid.place(slot)
                 bars.setdefault(bar, {}).setdefault(letter, set()).add(place)
+    return bars
+
+
+def drum_text(cells):
+    return ' | '.join(f'{k} ' + ' '.join(map(str, sorted(cells[k]))) for k in 'KSH' if k in cells)
+
+
+def cmd_drums(a):
+    grid = saved_grid(a.work)
+    if not (a.work / 'drums.json').exists():
+        sys.exit('no drums.json: `step drumparts` makes it')
+    bars = drum_bars(a.work, grid)
     if not bars:
         sys.exit('no drum hits: the drum stem is silent')
-    print(f'drums: bar | K kick, S snare, H hi-hat, then the slots of their hits, {grid.per_bar * grid.slots} slots in a bar. '
-          'Onset F in 24 pop songs: kick .92, snare .79, hi-hat .78; toms and cymbals are not shown')
+    print(f'drums: bar | K kick, S snare, H hi-hat ({grid.per_bar * grid.slots} slots/bar; no toms/cymbals)')
     for bar in bar_list(a.bars) if a.bars else sorted(bars):
-        cells = bars.get(bar, {})
-        print(f'{grid.label(bar, grid.slots)} | ' + ' | '.join(f'{k} ' + ' '.join(map(str, sorted(cells[k]))) for k in 'KSH' if k in cells))
+        print(f'{grid.label(bar, grid.slots)} | ' + drum_text(bars.get(bar, {})))
 
 
 def cmd_bass(a):
@@ -2413,50 +2424,62 @@ def dettato_onsets(work):
     return {p: np.array(times) for p, times in onsets.items()}
 
 
-def cmd_roll(a):
-    grid = saved_grid(a.work)
-    line_notes = bass_line(a.work, grid)
-    bass = stem_bass(line_notes, grid)
-    held = held_bass(line_notes, grid)
+def roll_notes(a, grid, key):
+    """The shown notes of `roll` for a.view or a.stem, merged: (notes, readers, doubts, labelled, hidden, text), where
+    text(bar, lowest, highest) gives the notes of the bar from `lowest` to below `highest`."""
     notes, readers = shown_notes(a)
     # a note with a label has the letter s, so `merged` starts a note at it: the start slot, the pitch and the letters find its label
     labels = {(grid.slot(n['on']), n['p'], n['by']): n['label'] for n in notes if n['label']}
     notes = merged(notes, grid)
     hidden = Counter(grid.place(round(n[0]))[0] for n in notes if not n[7])
-    chords = chord_frames(a.work)
     # dettato on backing.wav: of the shown notes that it does not have, 8% were true in rendered ensembles (92% of the others) and 1 in 5 was in
     # an agent's score of a real song (1 in 2 of the others)
     onsets = dettato_onsets(a.work) if a.view == 'piano' and not a.stem else None
     doubts = 'd' in readers or onsets is not None
-    key = bar_keys(a.work, grid)
 
     def unheard(start, p, by):
         if 'd' in readers:
             return 'd' not in by
         return onsets is not None and not (np.abs(onsets.get(p, np.empty(0)) - grid.time(start / grid.slots)) <= AGREE_S).any()
 
-    def in_bar(notes, bar):
+    def text(bar, lowest, highest):
         first, end = grid.first(bar) * grid.slots, grid.first(bar + 1) * grid.slots
-        return [(round(s) - first, e - s, p, v, k, by, labels.get((s, p, by), ''), unheard(s, p, by)) for s, e, p, v, k, _, by, show in notes if show and first <= round(s) < end]
+        return ' '.join(f'{round(s) - first}:{name(p, key(bar))}/{max(1, round(e - s))}' + ('!' if v >= STRONG else '') + (f'x{k}' if k >= 3 else '')
+                        + letters(by, readers) + labels.get((s, p, by), '') + '?' * unheard(s, p, by)
+                        for s, e, p, v, k, _, by, show in notes if show and first <= round(s) < end and lowest <= p < highest)
+    return notes, readers, doubts, bool(labels), hidden, text
 
-    def line(notes, lowest, highest, bar_key):
-        return ' '.join(f'{slot}:{name(p, bar_key)}/{max(1, round(length))}' + ('!' if v >= STRONG else '') + (f'x{k}' if k >= 3 else '') + letters(by, readers) + label + '?' * doubt
-                        for slot, length, p, v, k, by, label, doubt in notes if lowest <= p < highest)
 
-    print(f'bar chord bass | below {name(a.split)} | from {name(a.split)} | +hidden notes'
-          + (f'; all notes of {a.stem}.wav' if a.stem else f'; view {a.view}: {view_rule(a.view, readers)}') + f'; slot:pitch/sixteenths, {grid.per_bar * grid.slots} in a bar' + ('; ? = dettato does not have the note' if doubts else '') + (LABEL_KEY if labels else ''))
-    for bar in bar_list(a.bars):
+def bar_heads(work, grid, key):
+    """(head, bass line notes): head(bar, notes) is the bar, its chord and its bass note, as a `roll` line starts."""
+    line_notes = bass_line(work, grid) if (work / 'bass.json').exists() else []
+    bass, held = stem_bass(line_notes, grid), held_bass(line_notes, grid)
+    chords = chord_frames(work)
+
+    def head(bar, notes):
         low = bar_bass(notes, bass, bar, grid)
-        shown = in_bar(notes, bar)
-        print(f'{grid.label(bar, grid.slots)} {spelled_chord(over_bass(bar_chord(*chords, bar, grid), held.get(bar)), key(bar))} '
-              f'{name(low, key(bar)) if low else "-"} | {line(shown, 0, a.split, key(bar))} | {line(shown, a.split, 128, key(bar))}'
-              + (f' | +{hidden[bar]}' if hidden[bar] else ''))
+        chord_text = spelled_chord(over_bass(bar_chord(*chords, bar, grid), held.get(bar)), key(bar))
+        return f'{grid.label(bar, grid.slots)} {chord_text} {name(low, key(bar)) if low else "-"}'
+    return head, line_notes
+
+
+def cmd_roll(a):
+    grid = saved_grid(a.work)
+    key = bar_keys(a.work, grid)
+    notes, readers, doubts, labelled, hidden, text = roll_notes(a, grid, key)
+    head, _ = bar_heads(a.work, grid, key)
+    chords = chord_frames(a.work) if a.beats else None
+    print(f'bar chord bass | below {name(a.split)} | from {name(a.split)} | +hidden notes'
+          + (f'; all notes of {a.stem}.wav' if a.stem else f'; view {a.view}: {view_rule(a.view, readers)}') + f'; slot:pitch/sixteenths, {grid.per_bar * grid.slots} in a bar' + ('; ? = dettato does not have the note' if doubts else '') + (LABEL_KEY if labelled else ''))
+    for bar in bar_list(a.bars):
+        print(f'{head(bar, notes)} | {text(bar, 0, a.split)} | {text(bar, a.split, 128)}' + (f' | +{hidden[bar]}' if hidden[bar] else ''))
         if a.beats:
             print(f'  beats | {spelled_chord(beat_chords(*chords, bar, grid), key(bar))}')
 
 
 def cmd_levels(a):
-    stem_report(a.work)
+    if not a.bars:
+        stem_report(a.work)
     stems = played_stems(a.work) + ['src']
     by_bar = (a.work / 'grid.json').exists()
     if by_bar:
@@ -2469,9 +2492,54 @@ def cmd_levels(a):
         level = levels(a.work, stems, np.arange(0, sf.info(a.work / 'src.wav').duration + LEVELS_S, LEVELS_S))
         rows = [(f'{k * LEVELS_S} s', k) for k in range(len(level['src']))]
     shown = lambda db: '-' if db < -60 else f'{db:.0f}'
-    print(f'{"bar" if by_bar else "time"} | level in dB below the mix top: {" ".join(stems[:-1])} | mix (src); - = below -60 dB')
+    print(f'{"bar" if by_bar else "time"} | dB below mix top: {" ".join(stems[:-1])} | mix (- = < -60 dB)')
     for label, k in rows:
         print(f'{label} | ' + ' '.join(shown(level[stem][k]) for stem in stems[:-1]) + f' | {shown(level["src"][k])}')
+
+
+def cmd_section(a):
+    grid = saved_grid(a.work)
+    last = grid.last_bar()
+    bars = [b for b in bar_list(a.bars) if 1 <= b <= last]
+    if not bars:
+        sys.exit(f'no bars of the grid in {a.bars}')
+    key = bar_keys(a.work, grid)
+    all_stems = played_stems(a.work) + ['src']
+    level = levels(a.work, all_stems, [grid.bar_start(bar) for bar in range(1, last + 2)])
+    active = [s for s in all_stems[:-1] if any(level[s][b - 1] >= STEM_GATE_DB for b in bars)]
+    shown_db = lambda db: '-' if db < -60 else f'{db:.0f}'
+    print(f'levels (dB) | {" ".join(active)} | mix')
+    for bar in bars:
+        print(f'{grid.label(bar)} | ' + ' '.join(shown_db(level[s][bar - 1]) for s in active) + f' | {shown_db(level["src"][bar - 1])}')
+
+    notes, readers, doubts, labelled, hidden, text = roll_notes(argparse.Namespace(work=a.work, view=a.view, stem=None), grid, key)
+    head, line_notes = bar_heads(a.work, grid, key)
+    bass_lines = line_bars(line_notes, grid, 0)[0] if line_notes else {}
+    drums = drum_bars(a.work, grid)
+    tune_bars = {}
+    if 'lead' in active and (a.work / 'lead.wav').exists():
+        width = sung_width(grid)
+        sung = on_grid(octave_errors(sung_notes(*vocal_f0(a.work)), a.work), grid, width)
+        form = sheet(a.work)
+        if form:
+            _, s_sung = sheet_lines(form['melody'], grid, width, 0, 0)
+            sung = sheet_marks(sung, s_sung, width)
+        tune_bars = line_bars(sung, grid, 0)[0]
+    stem_text = {} if a.no_stems else {s: roll_notes(argparse.Namespace(work=a.work, view='all', stem=s), grid, key)[5]
+                                       for s in active if s in PART_NOTES}
+
+    print(f'bar chord bass | <{name(a.split)} | >={name(a.split)} | T tune, B bass, D drums ({grid.per_bar * grid.slots} slots/bar; view {a.view})'
+          + ('; ? = no d' if doubts else '') + ('; P = piano stem' if labelled else ''))
+    for bar in bars:
+        print(f'{head(bar, notes)} | {text(bar, 0, a.split)} | {text(bar, a.split, 128)}' + (f' | +{hidden[bar]}' if hidden[bar] else ''))
+        for label, line in (('T', tune_bars.get(bar)), ('B', bass_lines.get(bar))):
+            if line:
+                print(f'  {label} | ' + ' '.join(f'{slot}:{name(p, key(bar))}/{length}{marks}' for slot, length, p, marks in line))
+        if drums.get(bar):
+            print('  D | ' + drum_text(drums[bar]))
+        for s, s_text in stem_text.items():
+            if s_line := s_text(bar, 0, 128):
+                print(f'  {s} | {s_line}')
 
 
 def cmd_raw(a):
@@ -2505,14 +2573,15 @@ def cmd_peek(a):
     grid = saved_grid(a.work)
     spectrum, times = source_cqt(a.work) if a.stem == 'src' else cqt(stem_wav(a.work, a.stem), a.work / f'cqt_{a.stem}.npy')
     source = 'the mix' if a.stem == 'src' else f'{a.stem}.wav'
-    beats = [(beat, [window(spectrum, times, grid.time(grid.first(bar) + beat + k / 8), grid.time(grid.first(bar) + beat + (k + 1) / 8))
-                     for k in range(8)])
+    steps = 8 if a.fine else grid.slots
+    beats = [(beat, [window(spectrum, times, grid.time(grid.first(bar) + beat + k / steps), grid.time(grid.first(bar) + beat + (k + 1) / steps))
+                     for k in range(steps)])
              for bar in bar_list(a.bars) for beat in range(grid.count(bar))]
     top = max((column.max() for _, columns in beats for column in columns), default=0)
     if not top:
         sys.exit(f'{source} is silent in bars {a.bars}')
-    print('one character is 1/8 beat; a space starts a beat, | starts a bar; from silent to loud: " .:-=+*#%@", '
-          f'relative to the loudest pitch in these bars, {20 * np.log10(top / spectrum.max()):.0f} dB from the loudest moment of {source}')
+    unit = '1/8 beat' if a.fine else '1 slot'
+    print(f'1 char = {unit}; space = beat, | = bar; " .:-=+*#%@" vs peak ({20 * np.log10(top / spectrum.max()):.0f} dB of {source})')
     rows = {pitch: [] for pitch in pitches}
     for beat, columns in beats:
         for pitch in pitches:
@@ -2685,7 +2754,87 @@ def mostly_outside(notes):
     return [f'{bar} ({outside[bar]} of {tested[bar]})' for bar in sorted(tested) if 2 * outside[bar] >= tested[bar]]
 
 
+CHORD_QUALITIES = {
+    '': (0, 4, 7), 'maj': (0, 4, 7), 'M': (0, 4, 7),
+    'm': (0, 3, 7), 'min': (0, 3, 7),
+    'dim': (0, 3, 6), 'aug': (0, 4, 8), '+': (0, 4, 8),
+    'sus2': (0, 2, 7), 'sus4': (0, 5, 7), 'sus': (0, 5, 7),
+    '5': (0, 7),
+    '6': (0, 4, 7, 9), 'm6': (0, 3, 7, 9),
+    '7': (0, 4, 7, 10), 'maj7': (0, 4, 7, 11), 'M7': (0, 4, 7, 11),
+    'm7': (0, 3, 7, 10), 'mmaj7': (0, 3, 7, 11), 'mM7': (0, 3, 7, 11),
+    'dim7': (0, 3, 6, 9), 'm7b5': (0, 3, 6, 10), 'hdim7': (0, 3, 6, 10),
+    'aug7': (0, 4, 8, 10), '7sus4': (0, 5, 7, 10),
+    'add9': (0, 4, 7, 2), 'madd9': (0, 3, 7, 2),
+    '9': (0, 4, 7, 10, 2), 'maj9': (0, 4, 7, 11, 2), 'm9': (0, 3, 7, 10, 2),
+}
+CHORD_SYMBOL = re.compile(r'([A-G](?:#|b)?)([^/]*)(?:/([A-G](?:#|b)?))?')
+
+
+def chord_pcs(text):
+    """Pitch classes of a chord entry: '-' (no chord), pitch names ('E G B'), or a chord symbol ('Em', 'F#m7', 'A/B'). None if invalid."""
+    raw = str(text).strip()
+    if raw == '-':
+        return set()
+    notes = raw.split()
+    if not notes:
+        return None
+    if len(notes) > 1:
+        return {midi(t + '4') % 12 for t in notes} if all(PITCH.fullmatch(t + '4') for t in notes) else None
+    m = CHORD_SYMBOL.fullmatch(notes[0])
+    if not m or m[2] not in CHORD_QUALITIES:
+        return None
+    root = midi(m[1] + '4') % 12
+    pcs = {(root + step) % 12 for step in CHORD_QUALITIES[m[2]]}
+    if m[3]:
+        pcs.add(midi(m[3] + '4') % 12)
+    return pcs
+
+
+def init_song(a):
+    if a.song.exists() and not a.force:
+        sys.exit(f'{a.song} already exists (pass --force to overwrite)')
+    grid = saved_grid(a.work)
+    last = grid.last_bar()
+    key = bar_keys(a.work, grid)
+    tune_path = a.work / 'tune.json'
+    melody = read_json(tune_path).get('melody', {}) if tune_path.exists() else {}
+    sections_path = a.work / 'sections.json'
+    sections = read_json(sections_path).get('sections', {}) if sections_path.exists() else {}
+    chords_out, unsure = {}, []
+    if (a.work / 'chords.npy').exists():
+        chords = chord_frames(a.work)
+        held = held_bass(bass_line(a.work, grid), grid) if (a.work / 'bass.json').exists() else {}
+        prev = '-'
+        for bar in range(1, last + 1):
+            raw = over_bass(bar_chord(*chords, bar, grid), held.get(bar))
+            if '?' in raw:
+                unsure.append(bar)
+                raw = raw.replace('?', '')
+            spelled = spelled_chord(raw, key(bar))
+            if '>' in spelled:
+                first, second = spelled.split('>', 1)
+                if first != prev:
+                    chords_out[str(bar)] = first
+                    prev = first
+                if second != prev:
+                    chords_out[f'{bar}:{round(1 + grid.count(bar) / 2, 3):g}'] = second
+                    prev = second
+            elif spelled != prev:
+                chords_out[str(bar)] = spelled
+                prev = spelled
+    draft = {'melody': melody, 'chords': chords_out, 'sections': sections}
+    write_json(a.song, draft, indent=1)
+    note = '' if tune_path.exists() else ' (tune.json not found; run `tune` first for sung songs)'
+    print(f'wrote {a.song.as_posix()}: {len(melody)} melody notes, {len(chords_out)} chord changes, {len(sections)} sections{note}')
+    if unsure:
+        print(f'chords the model is not sure of (? in roll), check them with roll --beats: bars {bar_ranges(unsure)}')
+
+
 def cmd_song(a):
+    if a.init:
+        init_song(a)
+        return
     grid = saved_grid(a.work)
     song = read_song(a.song)
     last = grid.last_bar()
@@ -2699,20 +2848,27 @@ def cmd_song(a):
         else:
             bad.append(f'{key} {token}')
     tune.sort()
-    tones, bad_chords = {}, []      # (bar, beat) -> pitch classes; a chord holds to the next one in its bar or to the end of the bar
+    tones, bad_chords = {}, []      # (bar, beat) -> pitch classes (empty set = '-'); holds forward until the next entry
     for key, text in song.get('chords', {}).items():
         bar, _, beat = str(key).partition(':')
-        notes = str(text).split()
-        valid = re.fullmatch(r'[1-9]\d*', bar) and re.fullmatch(r'(\d+(\.\d+)?)?', beat) and notes and all(PITCH.fullmatch(t + '4') for t in notes)
+        pcs = chord_pcs(text)
+        valid = re.fullmatch(r'[1-9]\d*', bar) and re.fullmatch(r'(\d+(\.\d+)?)?', beat) and pcs is not None
         if valid and int(bar) <= last and 1 <= float(beat or 1) < grid.count(int(bar)) + 1 and on_slot(float(beat or 1)):
-            tones[int(bar), float(beat or 1)] = {midi(t + '4') % 12 for t in notes}
+            tones[int(bar), float(beat or 1)] = pcs
         else:
             bad_chords.append(f'{key}: {text}')
-    chord_bars = {bar for bar, _ in tones}
+    events = sorted(tones)
 
     def chord_at(bar, beat):
-        starts = [start for chord_bar, start in tones if chord_bar == bar and start <= beat]
-        return tones[bar, max(starts)] if starts else None
+        active = None
+        for cb, cs in events:
+            if (cb, cs) > (bar, beat):
+                break
+            active = tones[cb, cs]
+        return active or None
+
+    chord_bars = {b for b in range(1, last + 1)
+                  if chord_at(b, 1) or any(tones[cb, cs] for cb, cs in events if cb == b)}
     bad_sections, owner = [], {}
     for label, text in song.get('sections', {}).items():
         bars = section_bars(text)
@@ -2750,7 +2906,7 @@ def cmd_song(a):
     print(f'{len(tune)} melody notes in bars {bar_ranges(sorted({bar for *_, bar, _ in tune}))}; chords for {len(chord_bars)} of {last} bars')
     findings = {
         'melody entries that are not valid (bar:beat on a sixteenth of a bar of the grid)': bad,
-        'chord entries that are not valid (a bar or bar:beat on a sixteenth of a bar of the grid, and pitch names such as "E G B")': bad_chords,
+        'chord entries that are not valid (bar or bar:beat on a sixteenth, and a chord symbol such as "Em", pitch names such as "E G B", or "-")': bad_chords,
         'section entries that are not valid (a name and one bar range of the grid, such as "chorus 2": "30-37")': bad_sections,
         'bars in two sections': [f'{bar} ({" / ".join(labels)})' for bar, labels in sorted(owner.items()) if len(labels) > 1],
         'bars with no chord (song does not test their melody notes)': bar_ranges([bar for bar in range(1, last + 1) if bar not in chord_bars]).split(', ') if len(chord_bars) < last else [],
@@ -3084,11 +3240,18 @@ def main():
             (['--contour'], dict(action='store_true', help='also print the sung pitch of each slot in 4 steps, with syllable starts')),
             (['--fine'], dict(action='store_true', help='also print each slot in 3 steps with pitch and level (for one or two bars)')))
     command(cmd_peek, 'loudness of given pitches through time', bars, (['pitches'], dict(help='for example F#5,G5')),
-            (['--stem'], dict(choices=['src', 'drums', 'bass', 'other', 'vocals', 'lead', 'backing', *PART_NOTES], default='src', help='the audio to read (default src, the mix)')))
+            (['--stem'], dict(choices=['src', 'drums', 'bass', 'other', 'vocals', 'lead', 'backing', *PART_NOTES], default='src', help='the audio to read (default src, the mix)')),
+            (['--fine'], dict(action='store_true', help='1/8-beat resolution (default: 1 char per sixteenth slot)')))
+    command(cmd_section, 'bundled levels, roll, tune, bass, drums and active stems for a bar range', bars,
+            view,
+            (['--split'], dict(type=midi, default=59, help='lowest pitch of the high notes (default B3)')),
+            (['--no-stems'], dict(action='store_true', help='omit per-instrument stem note lines')))
     command(cmd_compare, 'compare a score with the recording', (['score'], dict(type=Path)), rows,
             (['--song'], dict(help='JSON with the melody: MELODY tests these notes')),
             (['--bars'], dict(help='also print pitch-class profiles of these bars')))
-    command(cmd_song, 'checks of song.json against the recording, before the score', (['song'], dict(type=Path)), rows)
+    command(cmd_song, 'checks of song.json against the recording, or --init to build a draft song.json', (['song'], dict(type=Path)), rows,
+            (['--init'], dict(action='store_true', help='create a draft song.json from tune.json, sections.json and the chord model')),
+            (['--force'], dict(action='store_true', help='overwrite an existing song.json with --init')))
     command(cmd_levels, 'when each stem plays, the tuning, and the level of each stem in each bar (each 4 s without a grid)',
             (['bars'], dict(nargs='?', help='bars, for example 5-8,12 (default: all)')))
     command(cmd_octave, 'move the melody of song.json in bar ranges by octaves, and record the move from the sung pitch',

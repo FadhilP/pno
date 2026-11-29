@@ -172,7 +172,7 @@ fn midi_plays_ornaments_grace_notes_arpeggios_and_fermatas() {
     let beat2: Vec<(u32, u8)> = m
         .notes
         .iter()
-        .filter(|n| (400..880).contains(&n.on) && n.key < 76)
+        .filter(|n| (400..800).contains(&n.on) && n.key < 76)
         .map(|n| (n.on, n.key))
         .collect();
     assert_eq!(
@@ -183,13 +183,13 @@ fn midi_plays_ornaments_grace_notes_arpeggios_and_fermatas() {
     let arp: Vec<(u32, u8)> = m
         .notes
         .iter()
-        .filter(|n| (880..1440).contains(&n.on))
+        .filter(|n| (800..1440).contains(&n.on))
         .map(|n| (n.on, n.key))
         .collect();
     assert_eq!(
         arp,
-        vec![(893, 60), (926, 64), (960, 67)],
-        "the roll ends on the beat"
+        vec![(843, 60), (904, 64), (960, 67)],
+        "the roll ends on the beat, and the major third takes longer than the minor third"
     );
     assert_eq!(m.tempo, vec![(0, 120), (1440, 60), (1920, 120)]);
 }
@@ -356,8 +356,9 @@ fn sine_wav(file: &Path) {
 
 #[test]
 fn sfizz_plays_the_score_with_an_sfz_instrument() {
-    if sfizz().is_none() {
-        eprintln!("sfizz_render not found; skipped");
+    let ffmpeg = std::env::var("PNO_FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
+    if sfizz().is_none() || Command::new(&ffmpeg).arg("-version").output().is_err() {
+        eprintln!("sfizz_render or ffmpeg not found; skipped");
         return;
     }
     let dir = temp_dir("play-sfizz");
@@ -380,8 +381,10 @@ fn sfizz_plays_the_score_with_an_sfz_instrument() {
     assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
     let bytes = std::fs::read(&wav).expect("WAV file");
     assert_eq!(&bytes[..4], b"RIFF");
-    // 5 bars of 4 beats at 60 quarters per minute: 20 s of 16-bit stereo at 48 kHz.
-    assert!(bytes.len() > 19 * 48_000 * 4, "{} bytes", bytes.len());
+    // 5 bars of 4 beats at 60 quarters per minute: the last note starts at 16 s and plays the
+    // 1 s sample, so 17 s or more of 16-bit stereo at 48 kHz. Before the loudness gain, the cut
+    // also kept 2 s of the raised noise floor.
+    assert!(bytes.len() > 17 * 48_000 * 4, "{} bytes", bytes.len());
     let data = bytes
         .windows(4)
         .position(|w| w == b"data")
@@ -391,7 +394,34 @@ fn sfizz_plays_the_score_with_an_sfz_instrument() {
         .chunks_exact(2)
         .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
         .max();
-    assert_eq!(peak, Some(29_204), "the loudest sample is at -1 dBFS");
+    assert!(
+        peak.is_some_and(|p| p <= 27_560),
+        "the limiter holds the samples below -1.5 dBFS: {peak:?}"
+    );
+    let measured = Command::new(&ffmpeg)
+        .args(["-hide_banner", "-nostats", "-i"])
+        .arg(&wav)
+        .args(["-af", "ebur128=framelog=quiet", "-f", "null", "-"])
+        .output()
+        .expect("ffmpeg runs");
+    let log = String::from_utf8_lossy(&measured.stderr);
+    let loudness: f64 = log
+        .lines()
+        .rev()
+        .find_map(|l| {
+            l.trim()
+                .strip_prefix("I:")?
+                .trim()
+                .strip_suffix("LUFS")?
+                .trim()
+                .parse()
+                .ok()
+        })
+        .expect("integrated loudness");
+    assert!(
+        (loudness + 16.0).abs() <= 1.0,
+        "the export is at -16 LUFS: {loudness}"
+    );
     let size =
         |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes")) as usize;
     assert_eq!(size(4), bytes.len() - 8, "RIFF size after the cut");
@@ -407,13 +437,10 @@ fn sfizz_plays_the_score_with_an_sfz_instrument() {
             .any(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs() > 8),
         "the silence of the 4 s tail is cut"
     );
-    let ffmpeg = std::env::var("PNO_FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
-    if Command::new(ffmpeg).arg("-version").output().is_ok() {
-        let mp3 = dir.join("s.mp3");
-        let run = pno(&["export", path(&score), path(&mp3), "--sound", path(&sfz)]);
-        assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
-        assert!(std::fs::metadata(&mp3).expect("MP3 file").len() > 10_000);
-    }
+    let mp3 = dir.join("s.mp3");
+    let run = pno(&["export", path(&score), path(&mp3), "--sound", path(&sfz)]);
+    assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+    assert!(std::fs::metadata(&mp3).expect("MP3 file").len() > 10_000);
 }
 
 #[test]
@@ -741,12 +768,10 @@ fn a_fermata_keeps_the_speed_of_rolls_grace_notes_and_trills() {
 1 lh | R |
 ";
     let m = export(&dir, &write(&dir, "f.pno", text), "f.mid", &[]);
-    let roll: Vec<u32> = keys_from(&m, 300, 481).iter().map(|n| n.0).collect();
-    // 35 ms at 120 quarters per minute is 33.6 ticks.
-    assert!(
-        roll.windows(2).all(|w| (33..=34).contains(&(w[1] - w[0]))),
-        "{roll:?}"
-    );
+    let roll: Vec<u32> = keys_from(&m, 240, 481).iter().map(|n| n.0).collect();
+    // At 120 quarters per minute: 64, 58 and 70 ms for a major third, a minor third and a fourth.
+    let steps: Vec<u32> = roll.windows(2).map(|w| w[1] - w[0]).collect();
+    assert_eq!(steps, vec![61, 56, 67], "{roll:?}");
     let grace = keys_from(&m, 800, 961);
     assert_eq!(grace.first().map(|g| g.1), Some(74));
     assert_eq!(grace.get(1).map(|g| g.0 - grace[0].0), Some(67), "70 ms");
@@ -977,6 +1002,39 @@ fn a_tempo_needs_a_number_above_zero() {
         "{}",
         run.stdout
     );
+}
+
+#[test]
+fn a_phrase_swings_less_velocity_in_pp_than_in_f() {
+    let dir = temp_dir("play-phrase-level");
+    let text = "@ format=1
+
+1 rh.dyn | f | _ | _ | _ |
+1 rh     | C5( | D5 | E5 | F5 |
+1 lh     | R |
+2 rh     | G5 | F5 | E5 | D5) |
+2 lh     | R |
+3 rh.dyn | pp | _ | _ | _ |
+3 rh     | C5( | D5 | E5 | F5 |
+3 lh     | R |
+4 rh     | G5 | F5 | E5 | D5) |
+4 lh     | R |
+";
+    let m = export(&dir, &write(&dir, "p.pno", text), "p.mid", &["--phrase"]);
+    let swing = |from: u32, to: u32| {
+        let v: Vec<u8> = m
+            .notes
+            .iter()
+            .filter(|n| (from..to).contains(&n.on))
+            .map(|n| n.vel)
+            .collect();
+        v.iter().max().zip(v.iter().min()).map(|(a, b)| a - b)
+    };
+    let (Some(f), Some(pp)) = (swing(0, 3840), swing(3840, 7680)) else {
+        panic!("notes in both phrases");
+    };
+    // pp (38) is 0.56 of mf (68): its arch is about 0.56 of the arch in f.
+    assert!(pp > 0 && pp * 4 < f * 3, "f swings {f}, pp {pp}");
 }
 
 #[test]

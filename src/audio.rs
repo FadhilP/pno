@@ -6,8 +6,17 @@ use crate::render::temp_path;
 // Salamander Grand Piano plays a release sample and a resonance sample for each key,
 // so the 64 voices of sfizz are too few with the pedal down.
 const POLYPHONY: &str = "256";
-// The loudest sample of an export: -1 dBFS.
-const PEAK: f64 = 29_204.0;
+// The loudness of an export in LUFS: streaming services play music at -14 to -16 LUFS.
+// At -16 a piano piece keeps its loudness range (Daydream: 13.5 LU -> 13.2; at -14, 12.6).
+const LOUDNESS: f64 = -16.0;
+// The limiter holds the samples below -1.5 dBFS, so the true peak stays near -1 dBTP.
+const LIMIT: f64 = 0.841;
+// The limiter takes at most this much from the loudest sample, so a sparse piece with a few
+// loud attacks is not squashed (Daydream needs 5.3 dB).
+const MAX_LIMIT_DB: f64 = 8.0;
+// ffmpeg gives this loudness for silence.
+const SILENCE_LUFS: f64 = -70.0;
+const FFMPEG_HINT: &str = "Install ffmpeg and put it on the PATH, or set PNO_FFMPEG to its path";
 // After the gain, the end is cut where no sample is above this level (-72 dBFS), plus a margin.
 const SILENT: i16 = 8;
 const MARGIN_SECONDS: f64 = 0.05;
@@ -76,16 +85,16 @@ pub fn render(midi: &[u8], sound: &Path, out: &Path) -> Result<(), String> {
                 "Install sfizz (https://sfz.tools/sfizz) and put sfizz_render on the PATH, or set PNO_SFIZZ to its path",
             )
         })
-        .and_then(|()| normalize(&wav))
+        .and_then(|()| level(&wav))
+        .and_then(|()| trim(&wav))
         .and_then(|()| {
             if is_wav {
                 return Ok(());
             }
             run(
-                crate::video::ffmpeg().arg("-i").arg(&wav)
-                    .arg(out),
+                crate::video::ffmpeg().arg("-i").arg(&wav).arg(out),
                 "ffmpeg",
-                "Install ffmpeg and put it on the PATH, or set PNO_FFMPEG to its path; or export a .wav file",
+                FFMPEG_HINT,
             )
         });
     let _ = std::fs::remove_file(&mid);
@@ -96,29 +105,83 @@ pub fn render(midi: &[u8], sound: &Path, out: &Path) -> Result<(), String> {
 }
 
 // sfizz writes the level of the samples; Salamander is recorded with much headroom.
-// The gain brings the loudest sample to PEAK and keeps the dynamics. The silence at the end
-// is cut.
-fn normalize(wav: &Path) -> Result<(), String> {
+// The gain brings the piece to LOUDNESS, and a limiter takes the few attacks above LIMIT.
+// A gain to the loudest sample instead left piano pieces at -18 to -21 LUFS.
+fn level(wav: &Path) -> Result<(), String> {
+    let measured = Command::new(program("PNO_FFMPEG", "ffmpeg"))
+        .args(["-hide_banner", "-nostats", "-i"])
+        .arg(wav)
+        .args([
+            "-af",
+            "ebur128=framelog=quiet:peak=sample",
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()
+        .map_err(|e| format!("cannot start ffmpeg: {e}. {FFMPEG_HINT}"))?;
+    let log = String::from_utf8_lossy(&measured.stderr);
+    let summary = (
+        measured.status.success(),
+        summary_value(&log, "I:", "LUFS"),
+        summary_value(&log, "Peak:", "dBFS"),
+    );
+    let (true, Some(loudness), Some(peak)) = summary else {
+        return Err(format!(
+            "ffmpeg cannot measure the loudness of {}: {}",
+            wav.display(),
+            log.trim()
+        ));
+    };
+    if loudness <= SILENCE_LUFS {
+        return Ok(());
+    }
+    let to_limit = 20.0 * LIMIT.log10() - peak;
+    let gain = (LOUDNESS - loudness).min(to_limit + MAX_LIMIT_DB);
+    let leveled = temp_path("level.wav");
+    let result = run(
+        crate::video::ffmpeg()
+            .arg("-i")
+            .arg(wav)
+            .arg("-af")
+            .arg(format!(
+                "volume={gain:.2}dB,alimiter=limit={LIMIT}:level=false:latency=true"
+            ))
+            .args(["-c:a", "pcm_s16le"])
+            .arg(&leveled),
+        "ffmpeg",
+        FFMPEG_HINT,
+    )
+    .and_then(|()| {
+        std::fs::copy(&leveled, wav)
+            .map(|_| ())
+            .map_err(|e| format!("cannot write {}: {e}", wav.display()))
+    });
+    let _ = std::fs::remove_file(&leveled);
+    result
+}
+
+// A value of the summary that ffmpeg's ebur128 filter prints, such as "I: -21.3 LUFS".
+fn summary_value(log: &str, label: &str, unit: &str) -> Option<f64> {
+    log.lines().rev().find_map(|line| {
+        line.trim()
+            .strip_prefix(label)?
+            .trim()
+            .strip_suffix(unit)?
+            .trim()
+            .parse()
+            .ok()
+    })
+}
+
+// The silence at the end is cut.
+fn trim(wav: &Path) -> Result<(), String> {
     let cannot = |e: std::io::Error| format!("cannot change {}: {e}", wav.display());
     let mut bytes = std::fs::read(wav).map_err(cannot)?;
     let Some(pcm) = pcm16_data(&bytes) else {
         return Err(format!("{} is not 16-bit PCM WAV", wav.display()));
     };
     let end = (pcm.start + pcm.len).min(bytes.len());
-    let data = &mut bytes[pcm.start..end];
-    let sample = |c: &[u8]| f64::from(i16::from_le_bytes([c[0], c[1]]));
-    let peak = data
-        .chunks_exact(2)
-        .map(|c| sample(c).abs())
-        .fold(0.0, f64::max);
-    if peak == 0.0 {
-        return Ok(());
-    }
-    let gain = PEAK / peak;
-    for c in data.chunks_exact_mut(2) {
-        let v = (sample(c) * gain).round().clamp(-32_768.0, 32_767.0) as i16;
-        c.copy_from_slice(&v.to_le_bytes());
-    }
     let data_is_last = end == bytes.len();
     if data_is_last && pcm.frame > 0 {
         let sound = bytes[pcm.start..end]

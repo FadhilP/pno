@@ -74,10 +74,12 @@ const RELEASE_FADE: f64 = 0.1;
 const AMBIENT: [f32; 3] = [0.34, 0.38, 0.46];
 const HIT_SPILL: f32 = 0.35;
 const HIT_SPILL_FALL: f32 = 13.0;
-// Each lit white key is a light LIGHT_ABOVE rows above the keyboard; a lit black key is a light at
-// its front end. Its strength halves at
-// LIGHT_FALLOFF pixels, and it reaches LIGHT_REACH pixels to each side.
+// A lit key gives two lights: the impact of the note, a point LIGHT_ABOVE rows above its back end,
+// and the glow of the key, a line from its back to its front end. Black keys between the key and
+// the back of a white key block the back part of the glow. Each light halves at LIGHT_FALLOFF
+// pixels, and it reaches LIGHT_REACH pixels to each side.
 const POINT_LIGHT: f32 = 0.6;
+const BODY_LIGHT: f32 = 0.3;
 const LIGHT_ABOVE: f32 = 30.0;
 const LIGHT_FALLOFF: f32 = 60.0;
 const LIGHT_REACH: f32 = 200.0;
@@ -94,13 +96,13 @@ const BLACK_REFLECTION: Rgb = [90, 70, 140];
 const REFLECTION_ROWS: usize = 20;
 
 const HIT_LINE: Rgb = [150, 165, 255];
-const HIT_LINE_WIDTH: usize = 3;
+const HIT_LINE_WIDTH: usize = 2;
 const HIT_CORE: f64 = 0.9;
 // Light energy put straight into the glow: the hit line, a lit key, and the hit point above it.
 const HIT_GLOW: Rgb = [120, 150, 255];
-const HIT_GLOW_GAIN: f64 = 2.5;
+const HIT_GLOW_GAIN: f64 = 1.2;
 const KEY_GLOW_GAIN: f64 = 0.6;
-const HIT_POINT_GAIN: f64 = 3.0;
+const HIT_POINT_GAIN: f64 = 1.8;
 const HIT_POINT_KEYS: f64 = 2.4;
 const HIT_POINT_ROWS: usize = 20;
 
@@ -758,33 +760,55 @@ fn light_keys(on_keys: &mut [[f32; 3]], scene: &Scene, lit: &[Lit]) {
     for (k, l) in scene.keys.iter().zip(lit).filter(|(_, l)| l.level > 0.0) {
         let color = l.color.map(|c| f32::from(c) / 255.0);
         let lx = k.x as f32 + k.width as f32 / 2.0;
-        // A black key glows from its front end, onto the white keys before it.
-        let ly = if k.black {
-            BLACK_KEY_HEIGHT as f32
+        let front = if k.black {
+            BLACK_KEY_HEIGHT
         } else {
-            -LIGHT_ABOVE
-        };
+            KEYBOARD_HEIGHT
+        } as f32;
         let from = (lx - LIGHT_REACH).max(0.0) as usize;
         let to = ((lx + LIGHT_REACH) as usize).min(WIDTH);
-        let strength = l.level as f32 * POINT_LIGHT;
+        let level = l.level as f32;
         for (row, line) in on_keys.chunks_exact_mut(WIDTH).enumerate() {
             let y = row as f32 + 0.5;
+            let back = row < BLACK_KEY_HEIGHT;
             for (col, px) in line.iter_mut().enumerate().take(to).skip(from) {
                 let x = col as f32 + 0.5;
-                let d = (x - lx).hypot(y - ly) / LIGHT_FALLOFF;
-                let on_black_key = row < BLACK_KEY_HEIGHT && black_column(scene, col);
-                let open = if on_black_key {
+                let on_black_key = back && black_column(scene, col);
+                let impact_open = if on_black_key {
                     1.0
                 } else {
-                    1.0 - shadow(scene, lx, ly, x, y)
+                    1.0 - shadow(scene, lx, -LIGHT_ABOVE, x, y)
                 };
-                let f = strength * open / (1.0 + d * d);
+                let d = (x - lx).hypot(y + LIGHT_ABOVE) / LIGHT_FALLOFF;
+                let impact = POINT_LIGHT * impact_open / (1.0 + d * d);
+                let blocked = back && !on_black_key && black_between(scene, k, col);
+                // Past a black key, only the part of the glow in front of the black keys reaches.
+                let dy = if blocked {
+                    BLACK_KEY_HEIGHT as f32 - y
+                } else {
+                    (y - front).max(0.0)
+                };
+                let d = (x - lx).hypot(dy) / LIGHT_FALLOFF;
+                let body = BODY_LIGHT / (1.0 + d * d);
+                let f = level * (impact + body);
                 for (v, c) in px.iter_mut().zip(color) {
                     *v += c * f;
                 }
             }
         }
     }
+}
+
+// A raised black key between key `k` and column `col` blocks the light that `k` gives off sideways.
+fn black_between(scene: &Scene, k: &Key, col: usize) -> bool {
+    let (a, b) = if col >= k.x + k.width {
+        (k.x + k.width, col)
+    } else if col < k.x {
+        (col + 1, k.x)
+    } else {
+        return false;
+    };
+    scene.black_before[b] > scene.black_before[a]
 }
 
 fn black_column(scene: &Scene, col: usize) -> bool {

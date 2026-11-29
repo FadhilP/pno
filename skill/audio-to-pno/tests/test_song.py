@@ -96,6 +96,86 @@ class CellsTest(unittest.TestCase):
     def test_marks_of_roll_and_tune_after_the_length_are_dropped(self):
         self.assertEqual(self.cells('1 rh 0:D5/4!tp 4:E5/4?s\n'), '1 rh | D5 | E5 | r | r |\n')
 
+    def test_plus_chord_shorthand_keeps_pno_marks(self):
+        self.assertEqual(self.cells('1 rh 0:C4+E4^m+G4/4 4:D4+F#4/4\n'), '1 rh | C4+E4^m+G4 | D4+F#4 | r | r |\n')
+
+
+class ChordPcsTest(unittest.TestCase):
+    def test_parses_pitch_names_chord_symbols_and_no_chord(self):
+        self.assertEqual(a2p.chord_pcs('E G B'), {4, 7, 11})
+        self.assertEqual(a2p.chord_pcs('Em'), {4, 7, 11})
+        self.assertEqual(a2p.chord_pcs('F#m7'), {6, 9, 1, 4})
+        self.assertEqual(a2p.chord_pcs('A/B'), {9, 1, 4, 11})
+        self.assertEqual(a2p.chord_pcs('Bb'), {10, 2, 5})
+        self.assertEqual(a2p.chord_pcs('Dsus4'), {2, 7, 9})
+        self.assertEqual(a2p.chord_pcs('-'), set())
+        for bad in ('', 'E X', 'Em7x', 'H7', 'A/Z'):
+            with self.subTest(bad=bad):
+                self.assertIsNone(a2p.chord_pcs(bad))
+
+
+class InitSongTest(unittest.TestCase):
+    def test_init_builds_draft_song_and_guards_overwrite(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            a2p.write_json(work / 'grid.json', dict(beats_per_bar=4, quarters_per_beat=1, beats=[0.5 * k for k in range(12)]))
+            a2p.write_json(work / 'tune.json', {'melody': {'1:1': 'E4', '2:1': 'G4'}})
+            a2p.write_json(work / 'sections.json', {'sections': {'verse': '1-3'}})
+            # chords.npy: 169 cols (12 roots * 14 kinds + N), ~10.76 frames/s; 3 bars = 6.0s -> 65 frames
+            frames = np.zeros((70, 12 * len(a2p.CHORD_KINDS) + 1), dtype=np.float32)
+            frames[:43, 4 * len(a2p.CHORD_KINDS) + 0] = 1.0    # bars 1-2 (0-4s): Em
+            frames[43:54, 0 * len(a2p.CHORD_KINDS) + 1] = 1.0  # bar 3 first half (4-5s): C
+            frames[54:, 7 * len(a2p.CHORD_KINDS) + 1] = 1.0    # bar 3 second half (5-6s): G
+            np.save(work / 'chords.npy', frames)
+            song_path = work / 'song.json'
+            with contextlib.redirect_stdout(io.StringIO()):
+                a2p.cmd_song(SimpleNamespace(work=work, song=song_path, init=True, force=False, rows=12))
+            draft = a2p.read_json(song_path)
+            self.assertEqual(draft['melody'], {'1:1': 'E4', '2:1': 'G4'})
+            self.assertEqual(draft['sections'], {'verse': '1-3'})
+            self.assertEqual(draft['chords'], {'1': 'Em', '3': 'C', '3:3': 'G'})
+            with self.assertRaises(SystemExit):
+                a2p.cmd_song(SimpleNamespace(work=work, song=song_path, init=True, force=False, rows=12))
+            with contextlib.redirect_stdout(io.StringIO()):
+                a2p.cmd_song(SimpleNamespace(work=work, song=song_path, init=True, force=True, rows=12))
+
+
+class SectionAndLevelsTest(unittest.TestCase):
+    def test_levels_range_skips_stem_report_and_section_bundles_active_layers(self):
+        import soundfile as sf
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            sr = 22050
+            t = np.linspace(0, 4.0, 4 * sr, endpoint=False, dtype=np.float32)
+            tone = 0.5 * np.sin(2 * np.pi * 440 * t)
+            sf.write(work / 'src.wav', tone, sr)
+            sf.write(work / 'drums.wav', tone, sr)
+            sf.write(work / 'guitar.wav', np.zeros_like(tone), sr)
+            a2p.write_json(work / 'grid.json', dict(beats_per_bar=4, quarters_per_beat=1, beats=[0.5 * k for k in range(8)]))
+            a2p.write_json(work / 'drums.json', {'kick': [0.0], 'snare': [0.5], 'hh': []})
+            notes = {'notes': [{'on': 0.0, 'off': 0.5, 'p': 64, 'v': 90}]}
+            for name in ('tk', 'pt', 'bp'):
+                a2p.write_json(work / f'{name}.json', notes)
+            frames = np.zeros((50, 12 * len(a2p.CHORD_KINDS) + 1), dtype=np.float32)
+            frames[:, 4 * len(a2p.CHORD_KINDS) + 0] = 1.0
+            np.save(work / 'chords.npy', frames)
+
+            full, ranged, sec = io.StringIO(), io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(full):
+                a2p.cmd_levels(SimpleNamespace(work=work, bars=None))
+            with contextlib.redirect_stdout(ranged):
+                a2p.cmd_levels(SimpleNamespace(work=work, bars='1-2'))
+            with contextlib.redirect_stdout(sec):
+                a2p.cmd_section(SimpleNamespace(work=work, bars='1-2', view='mix', split=59, no_stems=False))
+
+            self.assertIn('stems play', full.getvalue())
+            self.assertNotIn('stems play', ranged.getvalue())
+            out = sec.getvalue()
+            self.assertIn('levels (dB) | drums | mix', out)
+            self.assertNotIn('guitar', out)
+            self.assertIn('1 Em E4', out)
+            self.assertIn('  D | K 0 | S 4', out)
+
 
 class RangesTest(unittest.TestCase):
     def test_ranges_include_both_ends_and_a_whole_last_bar(self):

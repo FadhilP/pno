@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::accidental::key_alter;
-use crate::analysis::{Analysis, NoteRef, Part, PedalAction, flatten};
+use crate::analysis::{Analysis, DEFAULT_VELOCITY, NoteRef, Part, PedalAction, flatten};
 use crate::frac::Frac;
 use crate::model::{
     ArpKind, Articulation, Attr, Bar, BarStyle, Event, GroupHead, Jump, Lane, MarkKind, Mode, Note,
@@ -30,7 +30,11 @@ const PHRASE_VEL: f64 = 6.0;
 const PHRASE_TEMPO: f64 = 0.03;
 const GRACE_MS: f64 = 70.0;
 const ORNAMENT_MS: f64 = 70.0;
-const ARPEGGIO_MS: f64 = 35.0;
+// A roll step grows with the interval to the next note, as the hand moves farther: a third
+// about 60 ms, an octave about 110 ms.
+const ROLL_STEP_MS: f64 = 40.0;
+const ROLL_MS_PER_SEMITONE: f64 = 6.0;
+const ROLL_STEP_MAX_MS: f64 = 130.0;
 const PEDAL_CHANGE_MS: f64 = 60.0;
 const SHORTEST_MS: f64 = 20.0;
 // The notes of an ornament after its first note are softer by this velocity.
@@ -38,6 +42,7 @@ const ORNAMENT_SOFTER: f64 = 10.0;
 // With --humanize: the top note of `rh` at an onset with other notes comes this much earlier and louder.
 const MELODY_LEAD_MS: f64 = 20.0;
 const MELODY_VEL: f64 = 6.0;
+const LEVEL_FLOOR: f64 = 0.5;
 // The release sound after the last note. sfizz stops at the end of the MIDI file, because
 // with Salamander a signal of one sample value stays, and its wait for silence never ends.
 const TAIL_MS: f64 = 4000.0;
@@ -307,7 +312,7 @@ pub fn perform(a: &Analysis, opts: &Options) -> Result<Performance, String> {
     }
     if let Some(arcs) = &arcs {
         for r in &mut raw {
-            r.vel += arcs.vel(r.on + from);
+            r.vel += arcs.vel(r.on + from) * at_level(r.vel);
         }
     }
     let raw: Vec<Raw> = join_ties(raw)
@@ -1889,7 +1894,7 @@ fn humanize_notes(notes: &mut [Timed], tempo: &TempoMap, seed: u64) {
             };
             n.off += shift + connect + ms(rng.normal(10.0, 25.0));
             let stress = if n.raw.downbeat { 2.0 } else { 0.0 };
-            n.vel += loud + stress + rng.normal(1.5, 4.0);
+            n.vel += (loud + stress + rng.normal(1.5, 4.0)) * at_level(n.vel);
         }
     }
     let mut onsets: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
@@ -1905,7 +1910,7 @@ fn humanize_notes(notes: &mut [Timed], tempo: &TempoMap, seed: u64) {
         if let Some(i) = top {
             let at = notes[i].raw.on;
             notes[i].on -= tempo.ticks(at, MELODY_LEAD_MS);
-            notes[i].vel += MELODY_VEL;
+            notes[i].vel += MELODY_VEL * at_level(notes[i].vel);
         }
     }
 }
@@ -1933,11 +1938,22 @@ fn spread_arpeggios(notes: &mut [Timed], tempo: &TempoMap) {
             ids.reverse();
         }
         // The roll ends on the beat.
-        let step = tempo.ticks(notes[ids[0]].raw.on, ARPEGGIO_MS);
-        for (&i, notes_after) in ids.iter().rev().zip(0u32..) {
-            notes[i].on -= f64::from(notes_after) * step;
+        let at = notes[ids[0]].raw.on;
+        let mut lead = 0.0;
+        for k in (0..ids.len().saturating_sub(1)).rev() {
+            let interval = notes[ids[k + 1]].raw.key.abs_diff(notes[ids[k]].raw.key);
+            let step =
+                (ROLL_STEP_MS + ROLL_MS_PER_SEMITONE * f64::from(interval)).min(ROLL_STEP_MAX_MS);
+            lead += tempo.ticks(at, step);
+            notes[ids[k]].on -= lead;
         }
     }
+}
+// The velocity offsets of --phrase and --humanize are set for mf. One velocity step is a larger
+// change of loudness at a low velocity (sfz: gain = (velocity / 127)^2), so below mf the offsets
+// shrink with the velocity, to LEVEL_FLOOR at most; above mf they stay, so ff does not pin at 127.
+fn at_level(vel: f64) -> f64 {
+    (vel / DEFAULT_VELOCITY).clamp(LEVEL_FLOOR, 1.0)
 }
 
 // One key cannot sound twice: a note ends just before the next note on its key.
