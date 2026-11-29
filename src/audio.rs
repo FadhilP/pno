@@ -16,6 +16,13 @@ const LIMIT: f64 = 0.841;
 const MAX_LIMIT_DB: f64 = 8.0;
 // ffmpeg gives this loudness for silence.
 const SILENCE_LUFS: f64 = -70.0;
+// The reverb: the Brahmssaal, a chamber music hall of the Detmold University of Music, measured
+// with a dummy head in row 2 (CC BY 4.0; see assets/NOTICE.md). It is mixed in WET below the
+// dry sound, and the tone is a little darker.
+const ROOM_IR: &[u8] = include_bytes!("../assets/brahmssaal.wav");
+pub const REVERB_CREDIT: &str = "Detmold Brahmssaal, Open Database of Spatial Room Impulse Responses at Detmold University of Music (CC BY 4.0)";
+const WET: f64 = 0.26;
+const TONE: &str = "treble=g=-4:f=3000";
 const FFMPEG_HINT: &str = "Install ffmpeg and put it on the PATH, or set PNO_FFMPEG to its path";
 // After the gain, the end is cut where no sample is above this level (-72 dBFS), plus a margin.
 const SILENT: i16 = 8;
@@ -47,7 +54,7 @@ fn run(cmd: &mut Command, name: &str, hint: &str) -> Result<(), String> {
 
 // Plays the MIDI file with an SFZ instrument through sfizz, then converts the WAV with ffmpeg
 // if the output is not a WAV file.
-pub fn render(midi: &[u8], sound: &Path, out: &Path) -> Result<(), String> {
+pub fn render(midi: &[u8], sound: &Path, reverb: bool, out: &Path) -> Result<(), String> {
     let is_sfz = sound
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("sfz"));
@@ -69,8 +76,10 @@ pub fn render(midi: &[u8], sound: &Path, out: &Path) -> Result<(), String> {
     } else {
         temp_path("wav")
     };
+    let ir = reverb.then(|| temp_path("room.wav"));
     let result = std::fs::write(&mid, midi)
-        .map_err(|e| format!("cannot write {}: {e}", mid.display()))
+        .and_then(|()| ir.as_ref().map_or(Ok(()), |p| std::fs::write(p, ROOM_IR)))
+        .map_err(|e| format!("cannot write a temporary file: {e}"))
         .and_then(|()| {
             run(
                 Command::new(program("PNO_SFIZZ", "sfizz_render"))
@@ -85,19 +94,26 @@ pub fn render(midi: &[u8], sound: &Path, out: &Path) -> Result<(), String> {
                 "Install sfizz (https://sfz.tools/sfizz) and put sfizz_render on the PATH, or set PNO_SFIZZ to its path",
             )
         })
-        .and_then(|()| level(&wav))
+        .and_then(|()| level(&wav, ir.as_deref()))
         .and_then(|()| trim(&wav))
         .and_then(|()| {
             if is_wav {
                 return Ok(());
             }
             run(
-                crate::video::ffmpeg().arg("-i").arg(&wav).arg(out),
+                crate::video::ffmpeg()
+                    .arg("-i")
+                    .arg(&wav)
+                    .args(encoder_quality(out))
+                    .arg(out),
                 "ffmpeg",
                 FFMPEG_HINT,
             )
         });
     let _ = std::fs::remove_file(&mid);
+    if let Some(p) = &ir {
+        let _ = std::fs::remove_file(p);
+    }
     if !is_wav {
         let _ = std::fs::remove_file(&wav);
     }
@@ -107,17 +123,25 @@ pub fn render(midi: &[u8], sound: &Path, out: &Path) -> Result<(), String> {
 // sfizz writes the level of the samples; Salamander is recorded with much headroom.
 // The gain brings the piece to LOUDNESS, and a limiter takes the few attacks above LIMIT.
 // A gain to the loudest sample instead left piano pieces at -18 to -21 LUFS.
-fn level(wav: &Path) -> Result<(), String> {
-    let measured = Command::new(program("PNO_FFMPEG", "ffmpeg"))
-        .args(["-hide_banner", "-nostats", "-i"])
-        .arg(wav)
-        .args([
-            "-af",
-            "ebur128=framelog=quiet:peak=sample",
-            "-f",
-            "null",
-            "-",
-        ])
+// With the reverb, it comes first, so that the loudness counts it.
+fn level(wav: &Path, ir: Option<&Path>) -> Result<(), String> {
+    let rate = match ir {
+        Some(_) => Some(wav_rate(wav)?),
+        None => None,
+    };
+    let with_inputs = |cmd: &mut Command| {
+        cmd.arg("-i").arg(wav);
+        if let Some(ir) = ir {
+            cmd.arg("-i").arg(ir);
+        }
+    };
+    let mut measure = Command::new(program("PNO_FFMPEG", "ffmpeg"));
+    measure.args(["-hide_banner", "-nostats"]);
+    with_inputs(&mut measure);
+    let measured = measure
+        .arg("-filter_complex")
+        .arg(graph(rate, "ebur128=framelog=quiet:peak=sample"))
+        .args(["-map", "[out]", "-f", "null", "-"])
         .output()
         .map_err(|e| format!("cannot start ffmpeg: {e}. {FFMPEG_HINT}"))?;
     let log = String::from_utf8_lossy(&measured.stderr);
@@ -139,26 +163,59 @@ fn level(wav: &Path) -> Result<(), String> {
     let to_limit = 20.0 * LIMIT.log10() - peak;
     let gain = (LOUDNESS - loudness).min(to_limit + MAX_LIMIT_DB);
     let leveled = temp_path("level.wav");
-    let result = run(
-        crate::video::ffmpeg()
-            .arg("-i")
-            .arg(wav)
-            .arg("-af")
-            .arg(format!(
-                "volume={gain:.2}dB,alimiter=limit={LIMIT}:level=false:latency=true"
-            ))
-            .args(["-c:a", "pcm_s16le"])
-            .arg(&leveled),
-        "ffmpeg",
-        FFMPEG_HINT,
-    )
-    .and_then(|()| {
+    let mut apply = crate::video::ffmpeg();
+    with_inputs(&mut apply);
+    apply
+        .arg("-filter_complex")
+        .arg(graph(
+            rate,
+            &format!("volume={gain:.2}dB,alimiter=limit={LIMIT}:level=false:latency=true"),
+        ))
+        .args(["-map", "[out]", "-c:a", "pcm_s16le"])
+        .arg(&leveled);
+    let result = run(&mut apply, "ffmpeg", FFMPEG_HINT).and_then(|()| {
         std::fs::copy(&leveled, wav)
             .map(|_| ())
             .map_err(|e| format!("cannot write {}: {e}", wav.display()))
     });
     let _ = std::fs::remove_file(&leveled);
     result
+}
+
+// The filter graph from input 0 to `[out]`, ending with `last`. With the sample rate of the
+// audio, input 1 is the impulse response of the room, convolved and mixed in WET below the dry
+// sound. The measured response starts with the 36 ms the sound takes to reach the microphone;
+// that silence is cut, else the direct sound comes again as an echo.
+fn graph(room_rate: Option<u32>, last: &str) -> String {
+    match room_rate {
+        None => format!("[0:a]{last}[out]"),
+        Some(rate) => format!(
+            "[1:a]silenceremove=start_periods=1:start_threshold=-40dB:detection=peak,\
+             aresample={rate},aformat=channel_layouts=stereo[ir];\
+             [0:a]asplit[dry][send];[send][ir]afir=irnorm=2:gtype=none[wet];\
+             [dry][wet]amix=inputs=2:weights='1 {WET}':normalize=0,{TONE},{last}[out]"
+        ),
+    }
+}
+
+fn wav_rate(wav: &Path) -> Result<u32, String> {
+    let bytes = std::fs::read(wav).map_err(|e| format!("cannot read {}: {e}", wav.display()))?;
+    pcm16_data(&bytes)
+        .map(|pcm| pcm.rate)
+        .ok_or_else(|| format!("{} is not 16-bit PCM WAV", wav.display()))
+}
+
+// ffmpeg's default for MP3 and Ogg is about 128 kb/s, which is audibly lossy on piano; these are
+// the encoders' high-quality VBR settings (about 245 kb/s for MP3, 256 kb/s for Vorbis).
+fn encoder_quality(out: &Path) -> &'static [&'static str] {
+    let ext = out
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("mp3") => &["-q:a", "0"],
+        Some("ogg") => &["-q:a", "8"],
+        _ => &[],
+    }
 }
 
 // A value of the summary that ffmpeg's ebur128 filter prints, such as "I: -21.3 LUFS".

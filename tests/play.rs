@@ -377,6 +377,7 @@ fn sfizz_plays_the_score_with_an_sfz_instrument() {
         "--sound",
         path(&sfz),
         "--humanize",
+        "--no-reverb",
     ]);
     assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
     let bytes = std::fs::read(&wav).expect("WAV file");
@@ -438,9 +439,48 @@ fn sfizz_plays_the_score_with_an_sfz_instrument() {
         "the silence of the 4 s tail is cut"
     );
     let mp3 = dir.join("s.mp3");
-    let run = pno(&["export", path(&score), path(&mp3), "--sound", path(&sfz)]);
+    let run = pno(&[
+        "export",
+        path(&score),
+        path(&mp3),
+        "--sound",
+        path(&sfz),
+        "--no-reverb",
+    ]);
     assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
     assert!(std::fs::metadata(&mp3).expect("MP3 file").len() > 10_000);
+}
+
+#[test]
+fn the_reverb_goes_on_after_the_last_note() {
+    let ffmpeg = std::env::var("PNO_FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
+    if sfizz().is_none() || Command::new(&ffmpeg).arg("-version").output().is_err() {
+        eprintln!("sfizz_render or ffmpeg not found; skipped");
+        return;
+    }
+    let dir = temp_dir("play-reverb");
+    sine_wav(&dir.join("a4.wav"));
+    let sfz = write(
+        &dir,
+        "sine.sfz",
+        "<region> sample=a4.wav pitch_keycenter=69 lokey=0 hikey=127 ampeg_release=0.1\n",
+    );
+    let score = write(&dir, "s.pno", REPEAT);
+    let length = |extra: &[&str], name: &str| {
+        let wav = dir.join(name);
+        let mut args = vec!["export", path(&score), path(&wav), "--sound", path(&sfz)];
+        args.extend_from_slice(extra);
+        let run = pno(&args);
+        assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+        std::fs::metadata(&wav).expect("WAV file").len()
+    };
+    let dry = length(&["--no-reverb"], "dry.wav");
+    let wet = length(&[], "wet.wav");
+    // The hall rings on for more than half a second after the dry sound has ended.
+    assert!(
+        wet > dry + 48_000 * 4 / 2,
+        "dry {dry} bytes, with the reverb {wet}"
+    );
 }
 
 #[test]

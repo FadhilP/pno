@@ -155,6 +155,9 @@ struct ExportArgs {
     /// MIDI, audio and video: play only a bar range, for example 9-14
     #[arg(long)]
     bars: Option<String>,
+    /// Audio and video with --sound: play with no reverb. By default the piano plays in the Brahmssaal of the Detmold University of Music, with a slightly darker tone
+    #[arg(long)]
+    no_reverb: bool,
     /// Video: the note colours of the upper and the lower staff, for example 5CC478,5494E4
     #[arg(long, value_name = "RH,LH")]
     colors: Option<String>,
@@ -484,6 +487,8 @@ struct Sources<'a> {
     // The performance with the release tail, for audio and video with --sound.
     released: Option<perform::Performance>,
     sound: Option<&'a Path>,
+    // The Brahmssaal reverb, for audio and video with --sound.
+    reverb: bool,
     hands: video::Hands,
     background: Option<video::Background<'a>>,
     xml: Option<String>,
@@ -505,7 +510,7 @@ fn export_one(out: &Path, kind: Output, src: &Sources) -> Result<Vec<PathBuf>, S
             let wav = render::temp_path("wav");
             let silent = render::temp_path("mp4");
             let (sound, picture) = std::thread::scope(|s| {
-                let sound = s.spawn(|| audio::render(&bytes, sfz, &wav));
+                let sound = s.spawn(|| audio::render(&bytes, sfz, src.reverb, &wav));
                 let picture = video::render(
                     p,
                     &src.hands,
@@ -525,7 +530,7 @@ fn export_one(out: &Path, kind: Output, src: &Sources) -> Result<Vec<PathBuf>, S
         }
         (Output::Audio, Some(sfz)) => {
             let p = src.released.as_ref().ok_or_else(missing)?;
-            audio::render(&midi::write(p)?, sfz, out)?;
+            audio::render(&midi::write(p)?, sfz, src.reverb, out)?;
         }
         (Output::MusicXml, _) => write(src.xml.as_ref().ok_or_else(missing)?.as_bytes())?,
         (Output::Video, None) => return Err(missing()),
@@ -700,6 +705,7 @@ fn export(args: ExportArgs) -> Result<(), Failure> {
         seed,
         phrase,
         sound,
+        no_reverb,
         bars,
         colors,
         sheet,
@@ -739,6 +745,11 @@ fn export(args: ExportArgs) -> Result<(), Failure> {
         });
     }
     let sampled_with_sound = sampled && sound.is_some();
+    if no_reverb && !sampled_with_sound {
+        return Err(usage(
+            "--no-reverb applies only to audio and video output with --sound",
+        ));
+    }
     let performed = has(Output::Midi) || sampled_with_sound;
     let shaped = humanize || phrase.is_some() || bars.is_some();
     if shaped && !performed {
@@ -796,6 +807,7 @@ fn export(args: ExportArgs) -> Result<(), Failure> {
             .then(|| perform_with(perform::Tail::Release))
             .transpose()?,
         sound: sound.as_deref(),
+        reverb: !no_reverb,
         hands,
         background: background.as_deref().map(|file| video::Background {
             file,
@@ -821,13 +833,19 @@ fn export(args: ExportArgs) -> Result<(), Failure> {
             Err(e) => failed.push(e),
         }
     }
-    if failed.is_empty() {
-        return Ok(());
+    if !failed.is_empty() {
+        return Err(Failure {
+            code: 1,
+            msg: failed.join("\n"),
+        });
     }
-    Err(Failure {
-        code: 1,
-        msg: failed.join("\n"),
-    })
+    if sampled_with_sound && !no_reverb {
+        println!(
+            "reverb: {} (credit it where you publish)",
+            audio::REVERB_CREDIT
+        );
+    }
+    Ok(())
 }
 
 fn sheet_source(a: &analysis::Analysis, place: sheet::Place) -> Result<sheet::Source, String> {

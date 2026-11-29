@@ -43,7 +43,7 @@ A format 1 file with three tracks: a conductor track (tempo and time signatures)
 
 ## Audio (`audio.rs`)
 
-`render` writes the MIDI to a temporary file and runs `sfizz_render` with the SFZ instrument (`PNO_SFIZZ`, else the `PATH`). `level` measures the loudness with ffmpeg's `ebur128` filter and sets it to -16 LUFS, with `alimiter` below -1.5 dBFS (at most 8 dB of limiting, so a sparse piece can stay below -16 LUFS). `trim` cuts the silence at the end. It converts other formats with ffmpeg (`PNO_FFMPEG`).
+`render` writes the MIDI to a temporary file and runs `sfizz_render` with the SFZ instrument (`PNO_SFIZZ`, else the `PATH`). Unless `--no-reverb`, `render` writes the built-in impulse response (`ROOM_IR`, the Brahmssaal) to a temporary file, and `graph` convolves the WAV with it (`afir`, after cutting its leading silence), mixes it in `WET` below the dry sound and cuts the treble a little (`TONE`). `level` measures the loudness with ffmpeg's `ebur128` filter and sets it to -16 LUFS, with `alimiter` below -1.5 dBFS (at most 8 dB of limiting, so a sparse piece can stay below -16 LUFS). `trim` cuts the silence at the end. It converts other formats with ffmpeg (`PNO_FFMPEG`).
 
 ## Video (`video.rs`)
 

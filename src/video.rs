@@ -1198,7 +1198,8 @@ pub fn render(
     let mut encoder = ffmpeg()
         .args(["-f", "rawvideo", "-pix_fmt", "rgb24"])
         .args(["-s", &size, "-r", &FPS.to_string(), "-i", "-"])
-        .args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"])
+        // YouTube encodes every upload again: a cleaner source keeps the soft glows free of blocks.
+        .args(["-c:v", "libx264", "-preset", "slow", "-crf", "16"])
         .args(["-pix_fmt", "yuv420p", "-an"])
         .arg(out)
         .stdin(Stdio::piped())
