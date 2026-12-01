@@ -4,12 +4,12 @@ use super::fix::round2;
 use super::report::{Report, Row};
 use crate::frac::{Frac, NoteValue};
 use crate::model::{
-    AccDisplay, ArpKind, Articulation, Attr, BarStyle, BracketEnd, Break, Clef, Dyn, DynMark,
-    DynText, GlissLine, Hairpin, Jump, Key, MetaField, Meter, Metronome, Mode, OrnamentKind,
-    Ottava, PedalStyle, PhraseMark, Pitch, PitchMark, Place, Sign, Staff, TEMPO_RANGE, Tempo,
-    TempoMark, Text, TextFrame, TimeSymbol, TokMark, TupletLook,
+    AccDisplay, ArpKind, Articulation, Attr, BarStyle, BracketEnd, Break, Clef, Depth, Dyn,
+    DynMark, DynText, GlissLine, Hairpin, HairpinShape, Jump, Key, MetaField, Meter, Metronome,
+    Mode, OrnamentKind, Ottava, PedalStyle, PhraseMark, Pitch, PitchMark, Place, RollStart, Sign,
+    Staff, TEMPO_RANGE, Tempo, TempoMark, Text, TextFrame, TimeSymbol, TokMark, TupletLook,
 };
-use crate::musicxml::MUSICXML_VELOCITY_BASE;
+use crate::musicxml::{HAIRPIN_SHAPE, MUSICXML_VELOCITY_BASE, ROLL_ON_BEAT};
 use crate::perform::TICKS_PER_QUARTER;
 
 const POSITION_ATTRS: [&str; 12] = [
@@ -132,6 +132,7 @@ pub enum DirKind {
     DynText(DynText),
     Wedge {
         start: Option<Hairpin>,
+        shape: HairpinShape,
         number: u32,
         place: Option<Place>,
     },
@@ -146,7 +147,7 @@ pub enum DirKind {
     DashesStop {
         number: u32,
     },
-    Pedal(PedalKind, PedalStyle),
+    Pedal(PedalKind, PedalStyle, Depth),
     Octave {
         start: Option<Ottava>,
         number: u32,
@@ -1558,7 +1559,14 @@ fn notations(r: &mut Reader, n: Node, note: &mut SrcNote) -> Result<(), String> 
                             (Some("under"), _) | (_, Some("below")) => Some(PitchMark::TieDown),
                             _ => None,
                         };
-                        note.pitch_marks.extend(dir);
+                        // a note tied to two notes keeps one tie in pno, so it keeps the direction of the first one
+                        let has_dir = note
+                            .pitch_marks
+                            .iter()
+                            .any(|m| matches!(m, PitchMark::TieUp | PitchMark::TieDown));
+                        if !has_dir {
+                            note.pitch_marks.extend(dir);
+                        }
                     }
                     Some("stop") => note.tie_stop = true,
                     Some("let-ring") => note.pitch_marks.push(PitchMark::LetRing),
@@ -1702,15 +1710,23 @@ fn notations(r: &mut Reader, n: Node, note: &mut SrcNote) -> Result<(), String> 
                 }
             }
             "arpeggiate" => {
-                r.attrs(c, &["direction", "number"])?;
+                r.attrs(c, &["direction", "number", "id"])?;
                 let kind = match (c.attribute("direction"), c.attribute("number")) {
                     (Some("up"), _) => ArpKind::Up,
                     (Some("down"), _) => ArpKind::Down,
                     (_, Some(_)) => ArpKind::CrossStaff,
                     _ => ArpKind::Plain,
                 };
-                let mark = TokMark::Arp(kind);
-                if !note.tok_marks.contains(&mark) {
+                let start = if c
+                    .attribute("id")
+                    .is_some_and(|id| id.starts_with(ROLL_ON_BEAT))
+                {
+                    RollStart::OnBeat
+                } else {
+                    RollStart::BeforeBeat
+                };
+                let mark = TokMark::Arp(kind, start);
+                if !note.tok_marks.iter().any(|m| matches!(m, TokMark::Arp(..))) {
                     note.tok_marks.push(mark);
                 }
             }
@@ -1892,6 +1908,8 @@ fn direction(
     let mut tempo_attr = None;
     let mut dyn_attr = None;
     let mut jump = None;
+    let mut depth = Depth::Full;
+    let mut depth_rounded = false;
     if let Some(s) = sound {
         r.attrs(
             s,
@@ -1919,6 +1937,14 @@ fn direction(
             .map(str::parse::<f64>)
             .transpose()
             .map_err(|_| r.stop("a dynamics value"))?;
+        // A number below 100 percent is a half pedal; "yes" and 100 are a full pedal.
+        let percent = s
+            .attribute("damper-pedal")
+            .and_then(|v| v.parse::<f64>().ok());
+        if let Some(n) = percent.filter(|n| *n > 0.0 && *n < 100.0) {
+            depth = Depth::Half;
+            depth_rounded = n != 50.0;
+        }
         jump = if s.attribute("dacapo").is_some() {
             Some("dc")
         } else if s.attribute("dalsegno").is_some() {
@@ -1978,7 +2004,7 @@ fn direction(
                     pieces.push(Piece::Dyn(mark));
                 }
                 "wedge" => {
-                    r.attrs(x, &["type", "number", "niente", "line-type"])?;
+                    r.attrs(x, &["type", "number", "niente", "line-type", "id"])?;
                     if yes(x, "niente") {
                         return Err(r.stop("a hairpin with niente"));
                     }
@@ -1989,11 +2015,17 @@ fn direction(
                         Some("stop") => None,
                         _ => continue,
                     };
+                    let shape = x
+                        .attribute("id")
+                        .and_then(|id| id.strip_prefix(HAIRPIN_SHAPE)?.strip_prefix('-'))
+                        .and_then(|rest| HairpinShape::parse(rest.split('-').next()?))
+                        .unwrap_or(HairpinShape::Straight);
                     out.dirs.push(SrcDir {
                         t,
                         staff,
                         kind: DirKind::Wedge {
                             start,
+                            shape,
                             number,
                             place,
                         },
@@ -2034,10 +2066,13 @@ fn direction(
                     if kind == PedalKind::Start {
                         out.pedal_style = out.pedal_style.or(Some(style));
                     }
+                    if depth_rounded && kind != PedalKind::Stop {
+                        r.rep.drop(Row::PedalDepth);
+                    }
                     out.dirs.push(SrcDir {
                         t,
                         staff,
-                        kind: DirKind::Pedal(kind, style),
+                        kind: DirKind::Pedal(kind, style, depth),
                     });
                 }
                 "octave-shift" => {

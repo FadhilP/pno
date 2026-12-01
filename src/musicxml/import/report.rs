@@ -25,6 +25,7 @@ pub enum Row {
     HiddenSize,
     PedalSignChange,
     PedalStaff,
+    PedalDepth,
     JumpPlace,
     DynOrder,
     GraceSlash,
@@ -77,6 +78,9 @@ impl Row {
             }
             Row::PedalStaff => {
                 "pedal marks on the upper staff or above the lower staff; pno writes them below the lower staff (by design)"
+            }
+            Row::PedalDepth => {
+                "pedal depths between up and down other than 50 percent; pno writes each one as a half pedal (by design)"
             }
             Row::DynOrder => {
                 "the order of two dynamic marks at one time (by design); the note velocities stay"

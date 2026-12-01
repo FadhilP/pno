@@ -8,7 +8,7 @@ use super::report::{Report, Row};
 use crate::analysis::Part;
 use crate::frac::{Frac, NoteValue};
 use crate::model::{
-    AccDisplay, Attr, Bar, BarLayout, DynMark, DynText, El, ElKind, Event, Grace, GraceNote,
+    AccDisplay, Attr, Bar, BarLayout, Depth, DynMark, DynText, El, ElKind, Event, Grace, GraceNote,
     GroupHead, Head, Key, Lane, Line, MarkKind, Meter, Note, Pedal, PedalStyle, PhraseMark,
     PitchMark, Place, Score, Slurs, Staff, Tok, TokMark,
 };
@@ -1049,6 +1049,7 @@ fn mark_lines(
             }
             DirKind::Wedge {
                 start: Some(h),
+                shape,
                 number: n,
                 place,
             } => {
@@ -1060,7 +1061,7 @@ fn mark_lines(
                     Item {
                         start: t,
                         end: None,
-                        tok: Tok::Hairpin(*h, place.filter(|p| *p != Place::Below)),
+                        tok: Tok::Hairpin(*h, *shape, place.filter(|p| *p != Place::Below)),
                     },
                 );
                 open.push(OpenSpan {
@@ -1352,11 +1353,11 @@ fn pedal_line(
 ) -> Result<Line, String> {
     let lead = layout.lead;
     let end = layout.total() - layout.trail;
-    let mut events: Vec<(Frac, PedalKind, PedalStyle)> = m
+    let mut events: Vec<(Frac, PedalKind, PedalStyle, Depth)> = m
         .dirs
         .iter()
         .filter_map(|d| match d.kind {
-            DirKind::Pedal(k, style) => Some((d.t + lead, k, style)),
+            DirKind::Pedal(k, style, depth) => Some((d.t + lead, k, style, depth)),
             _ => None,
         })
         .collect();
@@ -1374,8 +1375,9 @@ fn pedal_line(
             }
         }
     };
-    for (t, kind, style) in events {
+    for (t, kind, style, depth) in events {
         let t = t.min(end);
+        let half = depth == Depth::Half;
         match kind {
             PedalKind::Start if cur.is_some() => {
                 // A second `Ped.` with no `*` before it changes the pedal; pedal lines that overlap are unclear.
@@ -1384,13 +1386,21 @@ fn pedal_line(
                 }
                 rep.drop(Row::PedalSignChange);
                 close(&mut cur, t);
-                cur = Some((t, Tok::Pedal(Pedal::Change)));
+                let p = if half { Pedal::Half } else { Pedal::Change };
+                cur = Some((t, Tok::Pedal(p)));
             }
-            PedalKind::Start => cur = Some((t, Tok::Pedal(Pedal::Press))),
+            PedalKind::Start => {
+                let p = if half { Pedal::Half } else { Pedal::Press };
+                cur = Some((t, Tok::Pedal(p)));
+            }
             PedalKind::Change => {
                 let held = cur.is_some();
                 close(&mut cur, t);
-                let p = if held { Pedal::Change } else { Pedal::Press };
+                let p = match (half, held) {
+                    (true, _) => Pedal::Half,
+                    (false, true) => Pedal::Change,
+                    (false, false) => Pedal::Press,
+                };
                 cur = Some((t, Tok::Pedal(p)));
             }
             PedalKind::Stop if cur.is_none() && style == PedalStyle::Sign => {

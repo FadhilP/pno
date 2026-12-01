@@ -216,13 +216,14 @@ pub fn sound(
             .filter(|p| a.abs(p.bar, p.at) == at)
             .map(|p| p.action)
             .collect();
-        let has = |x| actions.contains(&x);
-        let up_and_down = has(PedalAction::Stop) && has(PedalAction::Start);
-        let pedal = if has(PedalAction::Change) || up_and_down {
+        let starts = actions.iter().any(|x| matches!(x, PedalAction::Start(_)));
+        let stops = actions.contains(&PedalAction::Stop);
+        let changes = actions.iter().any(|x| matches!(x, PedalAction::Change(_)));
+        let pedal = if changes || (stops && starts) {
             "  [pedal change]"
-        } else if has(PedalAction::Start) {
+        } else if starts {
             "  [pedal down]"
-        } else if has(PedalAction::Stop) {
+        } else if stops {
             "  [pedal up]"
         } else {
             ""

@@ -294,6 +294,82 @@ fn hand_warnings_do_not_fail_the_check() {
 }
 
 #[test]
+fn a_staccato_that_the_pedal_holds_is_one_warning_for_a_run_of_bars() {
+    let bar = |n: u32| format!("{n} rh | R |\n{n} lh | D2 | D4+F4:st | D4+F4:st |");
+    let run = check_text(
+        "pedal_staccato",
+        &format!(
+            "@ time=3/4\n\n{}\n1 ped* | P | - | _ |\n\n{}\n\n{}\n\n{}\n4 ped | P | _ | _ |",
+            bar(1),
+            bar(2),
+            bar(3),
+            bar(4)
+        ),
+    );
+    assert_eq!(run.code, 0, "{}", run.stdout);
+    let held: Vec<&str> = run
+        .stdout
+        .lines()
+        .filter(|l| l.contains("the pedal holds this staccato"))
+        .collect();
+    assert_eq!(held.len(), 1, "{}", run.stdout);
+    assert!(
+        held[0].contains("1 lh cell 2") && held[0].ends_with("(in each bar to bar 3)"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn marks_that_the_music_undoes_are_warnings() {
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "dynamic_in_hairpin",
+            "1 rh.dyn | p | mf | _ | f |\n1 rh.hp | < | - | - | _ |\n1 rh | C5 | D5 | E5 | F5 |\n1 lh | R |",
+            "1 rh.dyn cell 2: a dynamic mark inside a hairpin",
+        ),
+        (
+            "staccato_tie",
+            "1 rh | C5:st | ~C5 | D5 | E5 |\n1 lh | R |",
+            "1 rh cell 1: a staccato on a note that ties on",
+        ),
+        (
+            "accent_on_tied",
+            "1 rh | C5 | ~C5:ac | D5 | E5 |\n1 lh | R |",
+            "1 rh cell 2: an accent on a tied note does nothing",
+        ),
+        (
+            "a_tempo_alone",
+            "1 tempo | \"a tempo\" | _ | _ | _ |\n1 rh | C5 | D5 | E5 | F5 |\n1 lh | R |",
+            "1 tempo cell 1: a return to the tempo with no tempo change before it",
+        ),
+        (
+            "change_in_change",
+            "1 tempo | \"rit.\" | _ | \"accel.\" | _ |\n1 rh | C5 | D5 | E5 | F5 |\n1 lh | R |",
+            "1 tempo cell 3: this tempo change starts while the one at 1 tempo cell 1 still runs",
+        ),
+    ];
+    for (name, body, want) in cases {
+        let run = check_text(name, body);
+        assert_eq!(run.code, 0, "{name}:\n{}", run.stdout);
+        assert!(
+            run.stdout.contains(&format!("warning: {want}")),
+            "{name}: expected `{want}` in:\n{}",
+            run.stdout
+        );
+    }
+    let in_order = [
+        "1 tempo | \"rit.\" | _ | _ | _ |\n1 rh | C5 | D5 | E5 | F5 |\n1 lh | R |\n\n2 tempo | \"a tempo\" | _ | _ | _ |\n2 rh | C5 | D5 | E5 | F5 |\n2 lh | R |",
+        "1 rh | {E5,F#5}C5+E5 | D5 | E5 | F5 |\n1 lh | R |",
+        "1 rh.dyn | p | _ | _ | f |\n1 rh.hp | < | - | - | _ |\n1 rh | C5 | D5 | E5 | F5 |\n1 lh | R |",
+    ];
+    for body in in_order {
+        let run = check_text("in_order", body);
+        assert!(!run.stdout.contains("warning:"), "{body}:\n{}", run.stdout);
+    }
+}
+
+#[test]
 fn bar_range_limits_the_report_but_not_the_result() {
     let body =
         format!("1 rh | C5 | ~D5 | E5 | F5 |\n1 lh {R}\n\n2 rh | C5 | D5 | E5 | F5 |\n2 lh {R}");

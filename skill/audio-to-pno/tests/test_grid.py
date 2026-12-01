@@ -69,6 +69,11 @@ class GridLinesTest(unittest.TestCase):
 
 
 class PhaseTest(unittest.TestCase):
+    def test_bar_phase_counts_downbeats_near_one_beat_once(self):
+        beats = np.arange(40) * 0.5
+        downbeats = np.repeat(beats[::4], 3) + np.tile([0, 0.01, 0.02], 10)
+        self.assertEqual(a2p.bar_phase(beats, downbeats, 0.0), (4, 0))
+
     def test_phase_path_ignores_a_run_shorter_than_two_moves(self):
         phase = np.array([0] * 8 + [1] * (2 * a2p.PHASE_MOVE - 1) + [0] * 8)
         self.assertEqual(a2p.phase_path(phase, 4).tolist(), [0] * len(phase))

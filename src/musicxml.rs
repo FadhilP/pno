@@ -6,14 +6,18 @@ use std::ops::RangeInclusive;
 use crate::analysis::{Analysis, Leaf, NoteRef, Part, PedalAction, Span, TupletGroup, flatten};
 use crate::frac::{Frac, NoteValue, lcm};
 use crate::model::{
-    AccDisplay, ArpKind, Articulation, Attr, BarStyle, BracketEnd, Break, Clef, Dyn, Event,
-    GlissLine, GraceNote, GroupHead, Hairpin, Head, Jump, Key, Lane, MarkKind, MetaField, Meter,
-    Mode, Note, OrnamentKind, Ottava, PedalStyle, PhraseMark, Pitch, PitchMark, Place, Sign, Staff,
-    Tempo, TempoMark, TextFrame, TimeSymbol, Tok, TokMark, TupletLook,
+    AccDisplay, ArpKind, Articulation, Attr, BarStyle, BracketEnd, Break, Clef, Depth, Dyn, Event,
+    GlissLine, GraceNote, GroupHead, Hairpin, HairpinShape, Head, Jump, Key, Lane, MarkKind,
+    MetaField, Meter, Mode, Note, OrnamentKind, Ottava, PedalStyle, PhraseMark, Pitch, PitchMark,
+    Place, RollStart, Sign, Staff, Tempo, TempoMark, TextFrame, TimeSymbol, Tok, TokMark,
+    TupletLook,
 };
 use crate::perform::TICKS_PER_QUARTER;
 
 pub const MUSICXML_VELOCITY_BASE: f64 = 90.0;
+pub const ROLL_ON_BEAT: &str = "pno-roll-on-beat";
+// A wedge id `pno-hairpin-late-...` carries the shape of a hairpin; MusicXML has no shape.
+pub const HAIRPIN_SHAPE: &str = "pno-hairpin";
 
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -60,6 +64,7 @@ struct Ctx<'s, 'a> {
     range: RangeInclusive<usize>,
     frame: Frame,
     pedal: PedalMarks,
+    default_beams: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -114,6 +119,7 @@ pub fn export(a: &Analysis, scope: Scope, pedal: PedalMarks) -> Result<String, S
         range,
         frame,
         pedal,
+        default_beams: !has_beam_marks(a),
     };
     let mut out = String::new();
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -155,6 +161,14 @@ fn meta(score: &crate::model::Score, f: MetaField) -> Option<&str> {
 fn header(ctx: &Ctx, out: &mut String) {
     let score = ctx.a.score;
     let titles = ctx.frame == Frame::Full;
+    // MuseScore 4 takes the title of a PDF from the work title.
+    if let Some(t) = meta(score, MetaField::Title).filter(|_| titles) {
+        let _ = writeln!(
+            out,
+            "  <work>\n    <work-title>{}</work-title>\n  </work>",
+            esc(t)
+        );
+    }
     // With no credit elements, MuseScore 4 builds the title frame from these fields.
     if let Some(sub) = meta(score, MetaField::Subtitle).filter(|_| titles) {
         let _ = writeln!(out, "  <movement-number>{}</movement-number>", esc(sub));
@@ -1024,16 +1038,16 @@ fn chord_xml(
         let _ = writeln!(out, "        <staff>{}</staff>", staff.number());
         if i == 0 {
             out.push_str(&match nc.part {
-                Part::Main => beams(a, nc.leaf),
+                Part::Main => beams(a, nc.leaf, ctx.default_beams),
                 Part::Grace(k) => ev
                     .grace
                     .as_ref()
-                    .map(|g| grace_beams(g, k))
+                    .map(|g| grace_beams(g, k, ctx.default_beams))
                     .unwrap_or_default(),
                 Part::After(k) => ev
                     .after
                     .as_ref()
-                    .map(|g| grace_beams(g, k))
+                    .map(|g| grace_beams(g, k, ctx.default_beams))
                     .unwrap_or_default(),
             });
         }
@@ -1144,7 +1158,7 @@ fn beam_xml(slots: &[BeamSlot], k: usize) -> String {
     out
 }
 
-fn beams(a: &Analysis, id: usize) -> String {
+fn beams(a: &Analysis, id: usize, defaults: bool) -> String {
     let leaf = &a.leaves[id];
     let Some(ids) = a.lane_leaves.get(&leaf.lane) else {
         return String::new();
@@ -1157,18 +1171,72 @@ fn beams(a: &Analysis, id: usize) -> String {
     let Some(k) = in_bar.iter().position(|i| *i == id) else {
         return String::new();
     };
-    let slots: Vec<BeamSlot> = in_bar
+    let mut slots: Vec<BeamSlot> = in_bar
         .iter()
         .map(|i| {
             let l = &a.leaves[*i];
             BeamSlot::of(l.event().map_or(&[], |e| e.marks.as_slice()), l.written)
         })
         .collect();
+    if defaults {
+        default_beams(a, &in_bar, &mut slots);
+    }
     beam_xml(&slots, k)
 }
 
-fn grace_beams(g: &crate::model::Grace, k: usize) -> String {
-    let slots: Vec<BeamSlot> = g
+// MuseScore ignores <stem> in a file with no <beam>, and with any <beam> it beams only what the
+// file says. So a score with no `:bb`/`:be` gets the groups that MuseScore makes itself.
+fn has_beam_marks(a: &Analysis) -> bool {
+    let beam = |m: &[TokMark]| {
+        m.iter()
+            .any(|t| matches!(t, TokMark::BeamBegin | TokMark::BeamEnd))
+    };
+    a.leaves.iter().filter_map(Leaf::event).any(|e| {
+        let graces = [&e.grace, &e.after].into_iter().flatten();
+        beam(&e.marks) || graces.flat_map(|g| &g.notes).any(|gn| beam(&gn.marks))
+    })
+}
+
+// One group per cell; in 4/4, eighths also join the two cells of each half.
+fn default_beams(a: &Analysis, ids: &[usize], slots: &mut [BeamSlot]) {
+    let Some(first) = ids.first() else {
+        return;
+    };
+    let layout = &a.score.bars[a.leaves[*first].bar].layout;
+    let half_bars = layout.meter.beats == [4] && layout.meter.beat_type == 4;
+    let cells: Vec<Option<usize>> = ids
+        .iter()
+        .zip(slots.iter())
+        .map(|(i, s)| {
+            let l = &a.leaves[*i];
+            let chord = l.event().is_some_and(|e| matches!(e.head, Head::Chord(_)));
+            (chord && s.count > 0).then(|| layout.cell_at(l.start))
+        })
+        .collect();
+    let joins = |i: usize| match (cells[i - 1], cells[i]) {
+        (Some(p), Some(c)) if p == c => true,
+        (Some(p), Some(c)) => {
+            let eighths = slots[i - 1].count == 1 && slots[i].count == 1;
+            half_bars && eighths && p % 2 == 0 && c == p + 1
+        }
+        _ => false,
+    };
+    let runs: Vec<bool> = (1..slots.len()).map(joins).collect();
+    let mut start = 0;
+    for i in 1..=slots.len() {
+        if i < slots.len() && runs[i - 1] {
+            continue;
+        }
+        if i - start >= 2 {
+            slots[start].begin = true;
+            slots[i - 1].end = true;
+        }
+        start = i;
+    }
+}
+
+fn grace_beams(g: &crate::model::Grace, k: usize, defaults: bool) -> String {
+    let mut slots: Vec<BeamSlot> = g
         .notes
         .iter()
         .map(|gn| {
@@ -1176,6 +1244,12 @@ fn grace_beams(g: &crate::model::Grace, k: usize) -> String {
             BeamSlot::of(&gn.marks, Frac::new(1, i64::from(v)))
         })
         .collect();
+    let beamable = slots.len() > 1 && slots.iter().all(|s| s.count > 0);
+    if defaults && beamable {
+        let last = slots.len() - 1;
+        slots[0].begin = true;
+        slots[last].end = true;
+    }
     beam_xml(&slots, k)
 }
 
@@ -1286,14 +1360,25 @@ fn notations(
         }
     }
     for m in nc.marks {
-        if let TokMark::Arp(k) = m {
+        if let TokMark::Arp(k, start) = m {
             let attrs = match k {
                 ArpKind::Plain => "",
                 ArpKind::Up => " direction=\"up\"",
                 ArpKind::Down => " direction=\"down\"",
                 ArpKind::CrossStaff => " number=\"1\"",
             };
-            let _ = writeln!(s, "          <arpeggiate{attrs}/>");
+            // MusicXML has no roll timing; pno reads this id back. MuseScore 4 hangs on an
+            // <other-notation>, so the mark is not one.
+            let id = match (start, r.part) {
+                (RollStart::BeforeBeat, _) => String::new(),
+                (RollStart::OnBeat, Part::Main) => {
+                    format!(" id=\"{ROLL_ON_BEAT}-{}-{}\"", r.leaf, r.note)
+                }
+                (RollStart::OnBeat, Part::Grace(g) | Part::After(g)) => {
+                    format!(" id=\"{ROLL_ON_BEAT}-{}-{}-{g}\"", r.leaf, r.note)
+                }
+            };
+            let _ = writeln!(s, "          <arpeggiate{attrs}{id}/>");
         }
     }
     s
@@ -1685,15 +1770,14 @@ fn pedal_directions(ctx: &Ctx, b: usize) -> Result<Vec<Direction>, String> {
         PedalStyle::Line => "line=\"yes\" sign=\"no\"",
         PedalStyle::Sign => "line=\"no\" sign=\"yes\"",
     };
-    let held_in = pedal_held_before(a, first_bar);
-    if b == first_bar && held_in {
+    if let (true, Some(depth)) = (b == first_bar, pedal_held_before(a, first_bar)) {
         out.push((
             direction(
                 0,
                 staff,
                 "below",
                 &[format!("<pedal type=\"start\" {style}/>")],
-                None,
+                damper(depth),
                 Layer::Staff,
             ),
             staff,
@@ -1701,22 +1785,22 @@ fn pedal_directions(ctx: &Ctx, b: usize) -> Result<Vec<Direction>, String> {
     }
     for p in a.pedals.iter().filter(|p| p.bar == b) {
         let kind = match p.action {
-            PedalAction::Start => "start",
+            PedalAction::Start(_) => "start",
             PedalAction::Stop => "stop",
-            PedalAction::Change => "change",
+            PedalAction::Change(_) => "change",
         };
         let mut d = direction(
             ctx.pos(b, p.at)?,
             staff,
             "below",
             &[format!("<pedal type=\"{kind}\" {style}/>")],
-            None,
+            p.action.depth().and_then(damper),
             Layer::Staff,
         );
         d.order = u8::from(p.action != PedalAction::Stop);
         out.push((d, staff));
     }
-    if b == last_bar && b + 1 < a.score.bars.len() && pedal_held_before(a, b + 1) {
+    if b == last_bar && b + 1 < a.score.bars.len() && pedal_held_before(a, b + 1).is_some() {
         out.push((
             direction(
                 ctx.pos(b, bar_end)?,
@@ -1732,12 +1816,20 @@ fn pedal_directions(ctx: &Ctx, b: usize) -> Result<Vec<Direction>, String> {
     Ok(out)
 }
 
-fn pedal_held_before(a: &Analysis, b: usize) -> bool {
-    let mut held = false;
+fn pedal_held_before(a: &Analysis, b: usize) -> Option<Depth> {
+    let mut held = None;
     for p in a.pedals.iter().filter(|p| p.bar < b) {
-        held = p.action != PedalAction::Stop;
+        held = p.action.depth();
     }
     held
+}
+
+// MusicXML gives the depth of a pedal in percent.
+fn damper(depth: Depth) -> Option<String> {
+    match depth {
+        Depth::Full => None,
+        Depth::Half => Some("damper-pedal=\"50\"".into()),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1802,16 +1894,27 @@ fn span_start(
                 Layer::Staff,
             ))
         }
-        Tok::Hairpin(h, _) => {
+        Tok::Hairpin(h, shape, _) => {
             let ty = match h {
                 Hairpin::Cresc => "crescendo",
                 Hairpin::Dim => "diminuendo",
+            };
+            let staff_n = match staff {
+                Staff::Upper => 1,
+                Staff::Lower => 2,
+            };
+            let id = match shape {
+                HairpinShape::Straight => String::new(),
+                _ => format!(
+                    " id=\"{HAIRPIN_SHAPE}-{}-{b}-{t}-{staff_n}-{n}\"",
+                    shape.name()
+                ),
             };
             Some(direction(
                 t,
                 staff,
                 span_place(span.tok, staff),
-                &[format!("<wedge type=\"{ty}\" number=\"{n}\"/>")],
+                &[format!("<wedge type=\"{ty}\" number=\"{n}\"{id}/>")],
                 None,
                 Layer::Staff,
             ))
@@ -1982,7 +2085,7 @@ fn span_place(tok: &Tok, staff: Staff) -> &'static str {
         Place::Below
     };
     match tok {
-        Tok::Hairpin(_, p) => placement(*p, Place::Below),
+        Tok::Hairpin(.., p) => placement(*p, Place::Below),
         Tok::Text(x) => placement(x.place, staff_place),
         Tok::Tempo(x) => placement(x.place, Place::Above),
         Tok::Ottava(Ottava::Up8 | Ottava::Up15) => "above",

@@ -223,6 +223,15 @@ class ChordFramesTest(unittest.TestCase):
             _, fr_blend = a2p.chord_frames(work)
             self.assertEqual(names[int(fr_blend[0].argmax())], 'Am')
             self.assertAlmostEqual(float(fr_blend[0].sum()), 1.0, places=5)
+            # Adding ChordFormer (43.07 Hz) strongly preferring C flips 3-way geometric mean back to C
+            cf = np.full((43, len(names)), 1e-4, dtype=np.float16)
+            cf[:, names.index('C')] = 0.90
+            cf[:, names.index('Am')] = 0.05
+            np.save(work / 'chords_cf.npy', cf)
+            _, fr_3way = a2p.chord_frames(work)
+            self.assertEqual(names[int(fr_3way[0].argmax())], 'C')
+            self.assertAlmostEqual(float(fr_3way[0].sum()), 1.0, places=5)
+            self.assertEqual(sorted(a2p.CF_ORDER), list(range(73)))
 
 
 if __name__ == '__main__':

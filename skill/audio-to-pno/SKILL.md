@@ -18,6 +18,7 @@ A2P="pno a2p -w work"
 - The commands are for Bash. Set `A2P` again in each tool call: shell variables do not stay.
 - `-w` is the folder for the files of one song. Use a new folder for each song.
 - Each command prints only a summary and the places with a problem. `compare`, `song` and `check` print at most 12 rows for each list (`--rows N` changes it) and write all rows to a file in `work/`. Read that file only when you need the rows.
+- Some agent tools truncate long command output (around 30 000 characters). Get a long view in separate tool calls of about 40 bars each (`section 1-40`, `section 41-80`), so that no part is cut and you need no second call to read it.
 
 ## Workflow
 
@@ -124,6 +125,8 @@ $A2P tune                 # the sung tune; also writes work/tune.json, a draft m
 
 Read a section with `section` first: one command gives what `levels`, `roll`, `tune`, `bass`, `drums` and `roll --stem` give for its bars, in the formats below. Its stem lines use the `all` view of each stem above -40 dB in the bars (`--no-stems` leaves them out). It does not give the `=N`, `inst`, `sheet` and `played` lines of `tune` or the `--beats` line: run `tune` and `roll --beats` for them.
 
+For the form of the whole song, read `levels` (with no bars it gives all bars) and the draft sections in `work/sections.json`, then read each section with `section`. Do not repeat plain `roll`, `levels`, `bass` or `drums` for bars that `section` gave you (still use `roll --beats` on unsure or fast chords, and `tune BARS --contour` or `--fine` on doubtful bars). Run `tune` one time for the whole song (it writes `work/tune.json`).
+
 A parallel phrase or bar, in this file, is the same phrase sung again, or played by an instrument (an intro or an outro often plays the tune). Read an unclear bar together with the bar that repeats it: a strong note that repeats in parallel bars is real.
 
 #### A `roll` line
@@ -199,7 +202,7 @@ Lines under a bar:
   - Do not add a note only because a `=` bar has it: that was right in 4 of 10 cases.
   - Move a note to another slot only when two or more `=` bars have it at that slot and no `=` bar has it at its own slot (right about 3 times for each wrong). One `=` bar with another slot shows nothing.
 - **`inst 1`:** an instrument plays the phrase of the bar in bar 1. The line has the top notes of that bar as slot:pitch, in the octave of the tune, with the model letters of `roll`. `tune` finds this only where the note models hear the instrument clearly (piano and voice); in band recordings it finds almost none, also where an instrument plays the tune. The phrase often goes on in the next bars: read `roll` there.
-  - Take the rhythm from an `inst` line: its onsets are sharp, and those of the voice are not. When a note there that `t` or `p` has (no letters, or letters with `t` or `p`) is one or two slots from the `tune` note of the same pitch, write its slot. A note without `t` and `p` has no sharp onset of a piano model. Tested on one song.
+  - Take the rhythm from an `inst` line: its onsets are sharp, and those of the voice are not. When a note there that `t` or `p` has (no letters, or letters with `t` or `p`) is one or two slots from the `tune` note of the same pitch, write its slot. A note without `t` and `p` has no sharp onset of a piano model. This was right on one piano-and-voice song; in two band songs, 11 of 13 tune notes moved to an `inst` slot were wrong, so in a band recording keep the `tune` slot.
   - Without an `inst` line, do not move a `tune` note to a `roll` note of the same pitch: that was wrong 2 times in 3.
 
 The first line gives the sung bars, the range, the count of each mark and the count of the `sheet` and `played` notes.
@@ -207,7 +210,7 @@ The first line gives the sung bars, the range, the count of each mark and the co
 Rules for the tune:
 
 - About 3 of 4 notes without `?` are the sung note in pitch and slot (2 of 3 above 135 BPM), and about 1 in 5 is false. Correct them with the parallel phrase.
-- Above 135 BPM (a sixteenth shorter than 0.11 s), `tune` writes the notes on eighths (even slots): a sung sixteenth there is lost. `bass` stays on sixteenths.
+- Above 135 BPM (a sixteenth shorter than 0.11 s), `tune` writes the notes on eighths (even slots), and `bass` stays on sixteenths. Sung sixteenths are rare there (in 88 pop songs, fewer than 1 note in 10). In a test run at 169 BPM, none of 45 pickups and scoop notes added to `song.json` by ear was sung: add a sung note between the eighths only when a parallel phrase and `peek` both have it. A pickup or ornament of your own goes in the score, not in `song.json`.
 - A bar with no notes after `|` is not sung. Take the tune there from `roll` (an intro or a solo is often an instrument). The `mix` view can hide an instrument tune and its octaves: read `roll --stem guitar` (or the stem of that instrument) and the `played` line, and give those bars in `played` of `song.json`.
 - Write the syllables as the tune notes. A note shorter than 0.2 s that starts with no new syllable (no `'` at it in `--contour`) is usually a slide or a turn of the singer: it was a real note in 4 of 10 cases. Write it as a grace note or leave it out, unless a `=` bar has it. A short note that starts a syllable was real in 6 of 10.
 - Notes with no gap between them can be one syllable (a melisma): keep the first note and the long ones.
@@ -224,7 +227,7 @@ Rules for the tune:
 
 Find the form first (which bars repeat), then the bass note and chord of each bar, then the melody. Write what you found to `work/song.json` now, before the score. `compare` and `check` test the score against this file, so it must come from the recording and not from the score.
 
-`$A2P song work/song.json --init` writes a draft to start from: the melody of `work/tune.json` (run `tune` first), the sections of `work/sections.json`, and each chord change of the chord model (`roll`), with the bass of `A/B`. It names the bars whose chord has `?`: check them with `roll --beats`. It does not write over a file without `--force`. Correct the draft with what you found.
+Start `song.json` from the draft that `$A2P song work/song.json --init` writes; do not write it from nothing. The draft has the melody of `work/tune.json` (run `tune` first), the sections of `work/sections.json`, and each chord change of the chord model (`roll`), with the bass of `A/B`. It names the bars whose chord has `?`: check them with `roll --beats`. It does not write over a file without `--force`. Correct the draft with what you found.
 
 ```json
 {
@@ -260,7 +263,8 @@ Then run `$A2P song work/song.json` before you write a note of the score. It tes
 - melody notes outside `played` where the voice sings another pitch (`2:2.75 D5<G4`; octaves do not count, so a tune moved with `--octave` passes). It marks about 6 of 100 correct notes, 7 of 10 notes a semitone wrong and 9 of 10 notes a tone wrong. A row is a reason to look, not to change: change the note only when `peek` and a parallel bar agree;
 - melody notes outside `played` where the voice does not sing and no reader of the mix or of a stem has the pitch within one slot (an instrument tune that `roll` does not show: give it in `played`);
 - melody notes in `played` that no reader of the mix or of a stem has within one slot, in any octave;
-- melody notes that are weak in the recording at their onset: the MELODY test of `compare` (step 5).
+- melody notes that are weak in the recording at their onset: the MELODY test of `compare` (step 5);
+- each change to the draft melody of `work/tune.json`: repitched (`12:2.5 F#4>G4`), removed (`>-`), added (`+A4`), moved by one beat or less (`>12:2.75`), or given to `played`. Octave moves of `octave` are not changes. `sung` after a repitched, removed or played note means that the voice sings the pitch class of the draft there. In 8 test runs, 6 ended with a worse melody than the draft: list each change in the report with its evidence, and undo a change that has none. `song.json` holds what the voice sings; the grace notes, pickup runs and flourishes that `style-guide.md` allows go only in the score.
 
 Look at each finding with `tune --contour`, `roll` or `peek`, then correct the file or keep the note.
 
@@ -269,6 +273,8 @@ Look at each finding with `tune --contour`, `roll` or `peek`, then correct the f
 Write `song.pno` with the `pno` skill: `@ key`, `@ time`, a tempo mark, `ped*`, then all bars. `pno fmt --fix` splits long notes into legal tied values. At a key change, give the new key on the bar where it starts: `22 @ key=Cm` (`pno spec 3.8`). a2p names each pitch and chord of a bar in the key of its draft section (sharps when `sheet.json` has no keys, and in lines with no bar such as `pitch classes`): copy the names, and respell them only where your `@ key=` differs.
 
 **Draft in slot form.** Do not write a generator, and do not build or copy bars with a script, also not bars that repeat: write each line of the draft yourself, so that a repeated bar can become a variant (`arranging.md`). Write a draft with lines `BAR LANE slot:pitch/sixteenths ...` (lanes `rh`, `lh`, `rh2`, `lh2`) and all other lines in pno form, then run `$A2P cells draft.txt > song.pno` and `pno fmt --fix song.pno`.
+
+- `$A2P song work/song.json --draft > draft.txt` starts the draft with `#` lines of facts, not a setting: `# === section (bars) ===` headers from `song.json`, `# BAR tune` with the melody in slot form (each note keeps the sung length that `tune` saved for the same onset and pitch class, including across barlines, capped at the next tune note; else it lasts until the next note in the bar with `?` after the length — check those with `tune` or `peek`; `= N` at the end means the tune of the bar matches bar N, so write a variant), and `# BAR chords` at each chord change. Set the tune of each section as `arranging.md` says, and write your own lines of each bar under its `#` lines; `cells` leaves out the lines that start with `#`. A `tune.json` from before 2026-11-29 has no lengths: run `tune` again.
 
 - It writes each slot line as the bar cells of the grid and copies the other lines.
 - Marks after the length (`!`, `x4`, model letters, `^`, `?`) are ignored; pno marks in the pitch stay (`0:F#6:v+4(/2`, `0:~A4/4`). A pno mark after the length (`2:D5/2:st`) stops `cells` with the token named.
@@ -341,6 +347,8 @@ For each later pass:
 2. Run `check` on the copy and on the new version, to get a before and after table.
 3. After the pass, `diff` the `rh` lines against the copy: a re-voicing pass can remove a melody correction from an earlier pass without any check failing.
 4. If the pass moves the tune, write a new `song.json` for the new version, and run `check` on the new version with the old file one time: it shows which melody notes moved.
+
+After each version, write `work/notes.md` for the next pass: the current version number (`v1`, `v2`, ...) and prior user feedback/changes, the form with its bars and macro dynamics/arc, the layers of each section and the piano voice of each, grid `--set` fields and any bar offset between `song.pno` and `work/grid.json`, each change to the tune, the bass or a chord, accepted `check`/`compare` findings and why they were kept, open doubts, and the export command with its seed and colours. Then a later pass can start in a new session from `song.pno`, `work/song.json` and `work/notes.md`. That session does not have the evidence of the first one: it runs the views again only for the bars that the pass changes.
 
 ### 8. Report
 

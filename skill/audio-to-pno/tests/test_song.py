@@ -2,6 +2,7 @@ import contextlib
 import io
 import tempfile
 import unittest
+from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -68,6 +69,14 @@ class SongFindingsTest(unittest.TestCase):
     def test_only_bars_with_half_or_more_notes_outside_the_chord_are_listed(self):
         notes = [(1, True), (1, False), (2, True), (2, False), (2, False), (3, False), (4, True)]
         self.assertEqual(a2p.mostly_outside(notes), ['1 (1 of 2)', '4 (1 of 1)'])
+
+    def test_tune_changes_ignore_key_form_and_recorded_octaves(self):
+        draft = {'melody': {'1:1': 'C4', '1:2.5': 'D4', '2:1': 'F4', '2:3': 'G4', '3:1': 'A4', '3:3': 'B4'}}
+        song = {'melody': {'1:1.0': 'C5', '1:2.50': 'D5', '2:1': 'F#4', '2:3.5': 'G4', '3:3': 'B4', '4:1': 'C5'},
+                'octaves': {'1': 1}, 'played': '3:3-3:4'}
+        changes = a2p.tune_changes(song, draft, lambda bar: 4 * (bar - 1))
+        self.assertEqual(changes, [('repitched', (2, 1), 65, 66), ('moved', (2, 3), 67, (2, Fraction(7, 2))),
+                                   ('removed', (3, 1), 69, None), ('played', (3, 3), 71, None), ('added', (4, 1), None, 72)])
 
     def test_another_sung_pitch_needs_another_pitch_class(self):
         self.assertEqual(a2p.other_pitch(np.array([62.1, 61.9, 62.0]), 60), 62)
@@ -194,6 +203,40 @@ class BarListTest(unittest.TestCase):
         for bad in ('8-5', 'a', '5-'):
             with self.subTest(bad=bad), self.assertRaises(SystemExit):
                 a2p.bar_list(bad)
+
+
+class SongDraftTest(unittest.TestCase):
+    def test_sung_lengths_where_onset_and_pitch_class_agree_else_to_the_next_note_with_a_mark(self):
+        song = {'melody': {'1:1': 'C5', '1:3': 'D5', '2:1': 'C5', '2:3': 'D5', '3:2': 'E5'}, 'chords': {'1': 'C', '2:3': 'G7'}}
+        tune = {'melody': {'1:1': 'C4', '1:3': 'D4', '2:1': 'C4', '2:3': 'D4', '3:2': 'F4'}, 'lengths': {'1:1': 6, '1:3': 4, '2:1': 6, '2:3': 4, '3:2': 2}}
+        self.assertEqual(a2p.song_draft(song, grid(beats=12), tune)[1:],
+                         ['# 1 tune 0:C5/6 8:D5/4', '# 1 chords 0:C', '# 2 tune 0:C5/6 8:D5/4 = 1', '# 2 chords 8:G7', '# 3 tune 4:E5/12?'])
+
+    def test_cross_bar_sung_lengths_sections_and_pickup_bar(self):
+        song = {'melody': {'0:4': 'G4', '1:4': 'C5', '2:3': 'D5', '3:1': 'E5'},
+                'chords': {'1': 'C'}, 'sections': {'verse': '1-2', 'chorus': '3'}}
+        tune = {'melody': {'0:4': 'G4', '1:4': 'C4', '2:3': 'D4', '3:1': 'E4'},
+                'lengths': {'0:4': 4, '1:4': 12, '2:3': 12, '3:1': 16}}
+        self.assertEqual(a2p.song_draft(song, grid(beats=12), tune)[1:],
+                         ['# 0 tune 12:G4/4',
+                          '# === verse (1-2) ===', '# 1 tune 12:C5/12', '# 1 chords 0:C',
+                          '# 2 tune 8:D5/8',
+                          '# === chorus (3) ===', '# 3 tune 0:E5/16'])
+
+    def test_duplicate_slot_never_emits_zero_length(self):
+        song = {'melody': {'1:1': 'C5', '1:1.0': 'C5'}}
+        tune = {'melody': {'1:1': 'C4'}, 'lengths': {'1:1': 8}}
+        self.assertEqual(a2p.song_draft(song, grid(beats=4), tune)[1:], ['# 1 tune 0:C5/1 0:C5/8'])
+
+    def test_cells_leaves_out_the_hash_lines(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            a2p.write_json(work / 'grid.json', dict(beats_per_bar=4, quarters_per_beat=1, beats=[1 + 0.5 * k for k in range(8)]))
+            (work / 'draft.txt').write_text('# 1 tune 0:C5/16\n1 rh 0:C5/16\n', encoding='utf-8')
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                a2p.cmd_cells(SimpleNamespace(work=work, draft=work / 'draft.txt'))
+            self.assertEqual(out.getvalue(), '1 rh | C5 | - | - | - |\n')
 
 
 class SlotCellsTest(unittest.TestCase):

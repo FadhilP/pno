@@ -45,9 +45,9 @@ Without offsets, every note takes the velocity of the dynamic mark and sounds fl
 
 - a level for a lane: `@ vel.lh=-14` in the header, or `23 @ vel.lh=-6 vel.rh2=-12` from a bar. About -6 to -12 is usually enough for balance. Avoid moving a lane far on the same bar as a dynamic change: the two steps add;
 - notes of a chord: `@ voicing.rh=-12` (in the header, or from a bar) makes accompaniment chord notes softer than the main note: the top note in the right hand, the bottom note in the left hand, or a pitch marked `^m` (`E4+G4^m+C5`, for a tune in an inner voice). An octave copy of the main note gets half. Do not write `^v` on every chord pitch for this;
-- one note or chord: `E5:v+8`; one pitch of a chord for an exception: `C4^v-6+E4+G5`;
+- one note or chord: `E5:v+8`; one pitch of a chord for an exception: `C4^v-6+E4+G5`. With `--humanize`, the melody note (`^m`, else the top note of `rh`) and the bass get +6 unless they have their own `:v` or `^v`, so a melody note with `:v+4` ends up softer than one without;
 - a tune in the left hand: raise that lane and soften the right-hand figuration for those bars, then restore them;
-- phrases: hairpins are visual only and do not change playback, so shape crescendos, phrase peaks, and tapers with note offsets. Change a mark's base velocity with `@ vel.mf=84`;
+- phrases: a hairpin ramps the velocity of the notes under it that have no offset of their own (to the mark at its end, else by 10), so a plain crescendo or taper needs only the hairpin (`<late` builds most near its end, `<early` or `>early` changes most at its start); use note offsets for phrase peaks and for shapes a straight ramp does not give. Change a mark's base velocity with `@ vel.mf=84`;
 - articulation and touch: velocity is not the only way to separate layers. Use slurs over singing phrases, `:st` for dry guitar or snare stabs, `:ac` for backbeats and syncopated pushes, and `:ten` for emotional melodic peaks (only where heard or musically meant).
 
 ## Repeated notes of the tune

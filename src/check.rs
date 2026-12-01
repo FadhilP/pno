@@ -1,3 +1,5 @@
+mod conflicts;
+
 use crate::analysis::{Analysis, Leaf, NoteRef, Part};
 use crate::diag::Diag;
 use crate::frac::Frac;
@@ -82,6 +84,7 @@ pub fn check(score: &Score, parse_diags: &[Diag]) -> Vec<Diag> {
     }
     velocity_range(&a, &mut diags);
     hand_warnings(&a, &mut diags);
+    conflicts::warn(&a, &mut diags);
     diags.sort_by_key(|d| (d.line, d.severity));
     diags.dedup();
     diags
@@ -175,7 +178,7 @@ fn sounding(a: &Analysis, bar: usize, staff: Staff, t: Frac) -> Vec<i32> {
 
 fn rolled(a: &Analysis, bar: usize, staff: Staff, t: Frac) -> bool {
     sounding_events(a, bar, staff, t)
-        .any(|ev| ev.marks.iter().any(|m| matches!(m, TokMark::Arp(_))))
+        .any(|ev| ev.marks.iter().any(|m| matches!(m, TokMark::Arp(..))))
 }
 
 fn hand_warnings(a: &Analysis, diags: &mut Vec<Diag>) {

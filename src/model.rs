@@ -123,7 +123,7 @@ pub enum Tok {
     Pedal(Pedal),
     Dyn(Dyn),
     DynText(DynText),
-    Hairpin(Hairpin, Option<Place>),
+    Hairpin(Hairpin, HairpinShape, Option<Place>),
     Text(Text),
     Tempo(Tempo),
     Clef(Clef),
@@ -483,6 +483,13 @@ pub enum ArpKind {
     CrossStaff,
 }
 
+// By default a roll ends on the beat, as its top note is the melody; `b` starts it there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RollStart {
+    BeforeBeat,
+    OnBeat,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TokMark {
     Art(Articulation),
@@ -494,7 +501,7 @@ pub enum TokMark {
         above: Option<i8>,
         below: Option<i8>,
     },
-    Arp(ArpKind),
+    Arp(ArpKind, RollStart),
     Small,
     Tremolo(u8),
     Vel(f64),
@@ -584,6 +591,13 @@ impl Event {
 pub enum Pedal {
     Press,
     Change,
+    Half,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Depth {
+    Full,
+    Half,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -654,6 +668,47 @@ pub struct Dyn {
 pub enum Hairpin {
     Cresc,
     Dim,
+}
+
+// How the level of a hairpin moves from its start to its end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HairpinShape {
+    Straight,
+    // Little change at first, most near the end.
+    Late,
+    // Most change at the start, then it settles.
+    Early,
+}
+
+impl HairpinShape {
+    pub const NAMES: [(HairpinShape, &str); 2] =
+        [(HairpinShape::Late, "late"), (HairpinShape::Early, "early")];
+
+    pub fn name(self) -> &'static str {
+        Self::NAMES
+            .iter()
+            .find(|(s, _)| *s == self)
+            .map_or("", |(_, n)| n)
+    }
+
+    pub fn parse(name: &str) -> Option<HairpinShape> {
+        match name {
+            "" => Some(HairpinShape::Straight),
+            _ => Self::NAMES
+                .iter()
+                .find(|(_, n)| *n == name)
+                .map(|(s, _)| *s),
+        }
+    }
+
+    // The part of the change that is done at x, the part of the hairpin's length.
+    pub fn done(self, x: f64) -> f64 {
+        match self {
+            HairpinShape::Straight => x,
+            HairpinShape::Late => x * x,
+            HairpinShape::Early => x * (2.0 - x),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -7,28 +7,82 @@ use crate::model::Staff;
 use crate::perform::{Performance, Played, TICKS_PER_QUARTER};
 use crate::sheet::{self, Place, Sheet, TimedBar};
 
-pub const WIDTH: usize = 1920;
-const HEIGHT: usize = 1080;
 const FPS: f64 = 60.0;
-const KEYBOARD_HEIGHT: usize = 260;
-const BLACK_KEY_HEIGHT: usize = KEYBOARD_HEIGHT * 62 / 100;
+// The sizes in pixels below are for a frame of BASE_HEIGHT rows; `Size` scales them to the frame.
+const BASE_HEIGHT: f64 = 1080.0;
+const KEYBOARD_HEIGHT: f64 = 260.0;
 // The system of the sheet takes at most this part of the frame.
 const SHEET_PART: f64 = 0.3;
 // A note falls from the top of the frame to the keyboard in this time.
 const SECONDS_SHOWN: f64 = 3.0;
 // The video starts this long before the music, so that the first notes fall.
 const LEAD_IN: f64 = 2.0;
+// The video goes on this long after the music, so that the last notes ring and the end is not abrupt.
+const TAIL: f64 = 2.0;
 // A note ends this long before the next note on its key, so that the eye sees two notes.
 const REPEAT_GAP: f64 = 0.04;
 const LOWEST_KEY: u8 = 21;
 const HIGHEST_KEY: u8 = 108;
 const WHITE_KEYS: f64 = 52.0;
 
+// The frame size of the video.
+#[derive(Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum Resolution {
+    // 1920×1080
+    #[default]
+    Hd,
+    // 2560×1440
+    #[value(name = "2k")]
+    Qhd,
+}
+
+// The frame in pixels, with the sizes that depend on it.
+#[derive(Clone, Copy)]
+struct Size {
+    width: usize,
+    height: usize,
+    scale: f64,
+    keyboard: usize,
+    black_key: usize,
+    glow_cell: usize,
+    // A thin line: 1 pixel at BASE_HEIGHT.
+    line: usize,
+}
+
+impl Size {
+    fn new(r: Resolution) -> Size {
+        let height = match r {
+            Resolution::Hd => 1080,
+            Resolution::Qhd => 1440,
+        };
+        let scale = height as f64 / BASE_HEIGHT;
+        let rows = |v: f64| ((v * scale).round() as usize).max(1);
+        let keyboard = rows(KEYBOARD_HEIGHT);
+        Size {
+            width: height * 16 / 9,
+            height,
+            scale,
+            keyboard,
+            black_key: keyboard * 62 / 100,
+            glow_cell: rows(GLOW_CELL),
+            line: rows(1.0),
+        }
+    }
+
+    fn px(self, v: f64) -> f64 {
+        v * self.scale
+    }
+
+    fn rows(self, v: usize) -> usize {
+        ((v as f64 * self.scale).round() as usize).max(1)
+    }
+}
+
 pub type Rgb = [u8; 3];
 const BACKGROUND: Rgb = [24, 24, 28];
 // The --background picture is darkened to this level, so that the notes stand out, unless
 // --background-level gives another.
-pub const BACKDROP_LEVEL: f64 = 0.55;
+pub const BACKDROP_LEVEL: f64 = 0.45;
 
 pub struct Background<'a> {
     pub file: &'a Path,
@@ -36,14 +90,15 @@ pub struct Background<'a> {
 }
 const SHADOW: Rgb = [0, 0, 0];
 const LINE: Rgb = [255, 255, 255];
-const OCTAVE_LINE_TINT: f64 = 0.1;
+const OCTAVE_LINE_TINT: f64 = 0.09;
 const BAR_LINE_TINT: f64 = 0.12;
 // The press of the pedal, the band while it is down, and the strip above the keyboard.
-const PEDAL_MARK: Rgb = [100, 78, 144];
-const PEDAL_TINT: f64 = 0.08;
+const PEDAL_MARK: Rgb = [200, 210, 230];
+const PEDAL_TINT: f64 = 0.02;
 const PEDAL_EDGE: usize = 1;
 const PEDAL_STRIP: usize = 2;
-const PEDAL_LINE_TINT: f64 = 0.35;
+// The pedal lines unless --pedal-level gives another.
+pub const PEDAL_LINE_TINT: f64 = 0.38;
 
 const NOTE_RADIUS: f64 = 7.0;
 const NOTE_LINE: f64 = 2.5;
@@ -114,13 +169,11 @@ const SPARKS_HELD: u64 = 2;
 const SPARK_RISE: f64 = 260.0;
 const SPARK_DRIFT: f64 = 70.0;
 
-const GLOW_SCALE: usize = 4;
-const GLOW_WIDTH: usize = WIDTH / GLOW_SCALE;
-const GLOW_HEIGHT: usize = HEIGHT / GLOW_SCALE;
+// The glow is drawn in cells of GLOW_CELL pixels a side.
+const GLOW_CELL: f64 = 4.0;
 const GLOW_RADIUS: usize = 1;
-// A second, wide glow at a quarter of the glow size again.
-const WIDE_WIDTH: usize = GLOW_WIDTH / GLOW_SCALE;
-const WIDE_HEIGHT: usize = GLOW_HEIGHT / GLOW_SCALE;
+// A second, wide glow in cells of WIDE_CELL glow cells a side.
+const WIDE_CELL: usize = 4;
 const WIDE_RADIUS: usize = 2;
 const WIDE_WEIGHT: f32 = 0.25;
 const BLUR_PASSES: usize = 3;
@@ -177,8 +230,8 @@ fn is_black(key: u8) -> bool {
     matches!(key % 12, 1 | 3 | 6 | 8 | 10)
 }
 
-fn keys() -> Vec<Key> {
-    let white = WIDTH as f64 / WHITE_KEYS;
+fn keys(width: usize) -> Vec<Key> {
+    let white = width as f64 / WHITE_KEYS;
     let mut whites_before = 0.0;
     (LOWEST_KEY..=HIGHEST_KEY)
         .map(|k| {
@@ -214,18 +267,27 @@ pub(crate) fn seconds(tempo: &[(f64, f64)], tick: f64) -> f64 {
     s + (tick - from) / TICKS_PER_QUARTER * 60.0 / qpm
 }
 
-struct Frame(Vec<u8>);
+struct Frame {
+    px: Vec<u8>,
+    width: usize,
+    height: usize,
+}
 
 impl Frame {
-    fn new() -> Frame {
-        Frame(vec![0; WIDTH * HEIGHT * 3])
+    fn new(size: Size) -> Frame {
+        Frame {
+            px: vec![0; size.width * size.height * 3],
+            width: size.width,
+            height: size.height,
+        }
     }
 
     fn fill(&mut self, x: usize, y: usize, w: usize, h: usize, c: Rgb) {
-        let (x0, x1) = (x.min(WIDTH), (x + w).min(WIDTH));
+        let width = self.width;
+        let (x0, x1) = (x.min(width), (x + w).min(width));
         let line = c.repeat(x1 - x0);
-        for row in y..(y + h).min(HEIGHT) {
-            self.0[(row * WIDTH + x0) * 3..(row * WIDTH + x1) * 3].copy_from_slice(&line);
+        for row in y..(y + h).min(self.height) {
+            self.px[(row * width + x0) * 3..(row * width + x1) * 3].copy_from_slice(&line);
         }
     }
 
@@ -238,10 +300,11 @@ impl Frame {
         h: usize,
         mut paint: impl FnMut(&mut [u8], usize, usize),
     ) {
-        for row in y..(y + h).min(HEIGHT) {
-            for col in x..(x + w).min(WIDTH) {
-                let at = (row * WIDTH + col) * 3;
-                paint(&mut self.0[at..at + 3], col, row);
+        let width = self.width;
+        for row in y..(y + h).min(self.height) {
+            for col in x..(x + w).min(width) {
+                let at = (row * width + col) * 3;
+                paint(&mut self.px[at..at + 3], col, row);
             }
         }
     }
@@ -333,6 +396,12 @@ pub(crate) fn lighten(c: Rgb, f: f64) -> Rgb {
 // two blurred copies, so that a light can be brighter than white.
 pub(crate) struct Light {
     sharp: Frame,
+    // The falling notes, for the pedal band to stay behind (`cover_notes`).
+    cover: Frame,
+    // The pixels of a glow cell along each side, and the cells of the glow and the wide glow.
+    cell: usize,
+    glow_size: (usize, usize),
+    wide_size: (usize, usize),
     glow: Vec<f32>,
     spare: Vec<f32>,
     wide: Vec<f32>,
@@ -343,33 +412,45 @@ pub(crate) struct Light {
 }
 
 impl Light {
-    fn new() -> Light {
+    fn new(size: Size) -> Light {
+        let cell = size.glow_cell;
+        let (gw, gh) = (size.width.div_ceil(cell), size.height.div_ceil(cell));
+        let (ww, wh) = (gw / WIDE_CELL, gh / WIDE_CELL);
         Light {
-            sharp: Frame::new(),
-            glow: vec![0.0; GLOW_WIDTH * GLOW_HEIGHT * 3],
-            spare: vec![0.0; GLOW_WIDTH * GLOW_HEIGHT * 3],
-            wide: vec![0.0; WIDE_WIDTH * WIDE_HEIGHT * 3],
-            wide_spare: vec![0.0; WIDE_WIDTH * WIDE_HEIGHT * 3],
+            sharp: Frame::new(size),
+            cover: Frame::new(size),
+            cell,
+            glow_size: (gw, gh),
+            wide_size: (ww, wh),
+            glow: vec![0.0; gw * gh * 3],
+            spare: vec![0.0; gw * gh * 3],
+            wide: vec![0.0; ww * wh * 3],
+            wide_spare: vec![0.0; ww * wh * 3],
             exposure: (0..EXPOSURE_STEPS)
                 .map(|e| 1.0 - (-(e as f32) / 255.0).exp())
                 .collect(),
-            on_keys: vec![[0.0; 3]; WIDTH * KEYBOARD_HEIGHT],
+            on_keys: vec![[0.0; 3]; size.width * size.keyboard],
         }
     }
 
     fn clear(&mut self) {
-        self.sharp.0.fill(0);
+        self.sharp.px.fill(0);
         self.glow.fill(0.0);
+    }
+
+    // The index in `glow` of the cell of a pixel.
+    fn cell_of(&self, col: usize, row: usize) -> usize {
+        (row / self.cell * self.glow_size.0 + col / self.cell) * 3
     }
 
     // A pixel that gives off light as a lit key does: `amount` 1 is a fully lit key.
     pub(crate) fn emit(&mut self, col: usize, row: usize, c: Rgb, amount: f64) {
-        let at = (row * WIDTH + col) * 3;
+        let at = (row * self.sharp.width + col) * 3;
         let core = lighten(c, EMIT_LIGHTEN).map(|v| f64::from(v) * f64::from(EMISSION) * amount);
-        for (s, v) in self.sharp.0[at..at + 3].iter_mut().zip(core) {
+        for (s, v) in self.sharp.px[at..at + 3].iter_mut().zip(core) {
             *s = (f64::from(*s) + v).min(255.0) as u8;
         }
-        let cell = (row / GLOW_SCALE * GLOW_WIDTH + col / GLOW_SCALE) * 3;
+        let cell = self.cell_of(col, row);
         for (g, v) in self.glow[cell..cell + 3].iter_mut().zip(c) {
             *g += (f64::from(v) * KEY_GLOW_GAIN * amount) as f32;
         }
@@ -377,7 +458,8 @@ impl Light {
 
     // Light under something drawn later that lets only this part of it through.
     pub(crate) fn dim_rows(&mut self, rows: std::ops::Range<usize>, keep: f64) {
-        for v in &mut self.sharp.0[rows.start * WIDTH * 3..rows.end * WIDTH * 3] {
+        let line = self.sharp.width * 3;
+        for v in &mut self.sharp.px[rows.start * line..rows.end * line] {
             *v = (f64::from(*v) * keep) as u8;
         }
     }
@@ -385,12 +467,12 @@ impl Light {
     // Light that only glows: each pixel of the rectangle adds `gain` times `c`.
     fn glow_box(&mut self, x: f64, y: f64, w: f64, h: f64, c: Rgb, gain: f64) {
         let at = |v: f64, max: usize| (v.max(0.0) as usize).min(max);
-        let (x0, x1) = (at(x, WIDTH), at(x + w, WIDTH));
-        let (y0, y1) = (at(y, HEIGHT), at(y + h, HEIGHT));
+        let (x0, x1) = (at(x, self.sharp.width), at(x + w, self.sharp.width));
+        let (y0, y1) = (at(y, self.sharp.height), at(y + h, self.sharp.height));
         let energy = c.map(|v| (f64::from(v) * gain) as f32);
         for row in y0..y1 {
             for col in x0..x1 {
-                let cell = (row / GLOW_SCALE * GLOW_WIDTH + col / GLOW_SCALE) * 3;
+                let cell = self.cell_of(col, row);
                 for (g, e) in self.glow[cell..cell + 3].iter_mut().zip(energy) {
                     *g += e;
                 }
@@ -399,34 +481,30 @@ impl Light {
     }
 
     fn add_to(&mut self, frame: &mut Frame) {
-        for (row, line) in self.sharp.0.chunks_exact(WIDTH * 3).enumerate() {
-            let start = row / GLOW_SCALE * GLOW_WIDTH * 3;
+        let (width, cell) = (self.sharp.width, self.cell);
+        let (gw, gh) = self.glow_size;
+        for (row, line) in self.sharp.px.chunks_exact(width * 3).enumerate() {
+            let start = row / cell * gw * 3;
             for (col, px) in line.chunks_exact(3).enumerate() {
-                let at = start + col / GLOW_SCALE * 3;
+                let at = start + col / cell * 3;
                 for (g, &v) in self.glow[at..at + 3].iter_mut().zip(px) {
                     *g += SHARP_GAIN * f32::from(v);
                 }
             }
         }
-        blur(
-            &mut self.glow,
-            &mut self.spare,
-            GLOW_WIDTH,
-            GLOW_HEIGHT,
-            GLOW_RADIUS,
-        );
+        blur(&mut self.glow, &mut self.spare, gw, gh, GLOW_RADIUS);
         self.add_wide();
-        let gain = GLOW_GAIN / (GLOW_SCALE * GLOW_SCALE) as f32;
-        let cols: Vec<_> = (0..WIDTH).map(|col| taps(col, GLOW_WIDTH)).collect();
-        let mut glow_row = vec![0.0; GLOW_WIDTH * 3];
+        let gain = GLOW_GAIN / (cell * cell) as f32;
+        let cols: Vec<_> = (0..width).map(|col| taps(col, gw, cell)).collect();
+        let mut glow_row = vec![0.0; gw * 3];
         let lines = frame
-            .0
-            .chunks_exact_mut(WIDTH * 3)
-            .zip(self.sharp.0.chunks_exact(WIDTH * 3));
+            .px
+            .chunks_exact_mut(width * 3)
+            .zip(self.sharp.px.chunks_exact(width * 3));
         for (row, (line, sharp)) in lines.enumerate() {
-            let (y0, y1, fy) = taps(row, GLOW_HEIGHT);
-            let upper = &self.glow[y0 * GLOW_WIDTH * 3..][..GLOW_WIDTH * 3];
-            let lower = &self.glow[y1 * GLOW_WIDTH * 3..][..GLOW_WIDTH * 3];
+            let (y0, y1, fy) = taps(row, gh, cell);
+            let upper = &self.glow[y0 * gw * 3..][..gw * 3];
+            let lower = &self.glow[y1 * gw * 3..][..gw * 3];
             for ((g, &u), &l) in glow_row.iter_mut().zip(upper).zip(lower) {
                 *g = gain * (u + (l - u) * fy);
             }
@@ -452,30 +530,26 @@ impl Light {
     }
 
     fn add_wide(&mut self) {
+        let (gw, _) = self.glow_size;
+        let (ww, wh) = self.wide_size;
         self.wide.fill(0.0);
-        let cells = (GLOW_SCALE * GLOW_SCALE) as f32;
-        for (row, line) in self.glow.chunks_exact(GLOW_WIDTH * 3).enumerate() {
-            let start = (row / GLOW_SCALE).min(WIDE_HEIGHT - 1) * WIDE_WIDTH * 3;
+        let cells = (WIDE_CELL * WIDE_CELL) as f32;
+        for (row, line) in self.glow.chunks_exact(gw * 3).enumerate() {
+            let start = (row / WIDE_CELL).min(wh - 1) * ww * 3;
             for (col, px) in line.chunks_exact(3).enumerate() {
-                let at = start + (col / GLOW_SCALE).min(WIDE_WIDTH - 1) * 3;
+                let at = start + (col / WIDE_CELL).min(ww - 1) * 3;
                 for (w, &v) in self.wide[at..at + 3].iter_mut().zip(px) {
                     *w += v / cells;
                 }
             }
         }
-        blur(
-            &mut self.wide,
-            &mut self.wide_spare,
-            WIDE_WIDTH,
-            WIDE_HEIGHT,
-            WIDE_RADIUS,
-        );
+        blur(&mut self.wide, &mut self.wide_spare, ww, wh, WIDE_RADIUS);
         let wide = &self.wide;
-        let at = |y: usize, x: usize, c: usize| wide[(y * WIDE_WIDTH + x) * 3 + c];
-        for (row, line) in self.glow.chunks_exact_mut(GLOW_WIDTH * 3).enumerate() {
-            let (y0, y1, fy) = taps(row, WIDE_HEIGHT);
+        let at = |y: usize, x: usize, c: usize| wide[(y * ww + x) * 3 + c];
+        for (row, line) in self.glow.chunks_exact_mut(gw * 3).enumerate() {
+            let (y0, y1, fy) = taps(row, wh, WIDE_CELL);
             for (col, px) in line.chunks_exact_mut(3).enumerate() {
-                let (x0, x1, fx) = taps(col, WIDE_WIDTH);
+                let (x0, x1, fx) = taps(col, ww, WIDE_CELL);
                 for (c, g) in px.iter_mut().enumerate() {
                     let upper = at(y0, x0, c) + (at(y0, x1, c) - at(y0, x0, c)) * fx;
                     let lower = at(y1, x0, c) + (at(y1, x1, c) - at(y1, x0, c)) * fx;
@@ -514,9 +588,9 @@ fn blur_line(src: &[f32], dst: &mut [f32], first: usize, step: usize, n: usize, 
     }
 }
 
-// The two cells around a pixel one GLOW_SCALE step finer, and the weight of the second.
-fn taps(i: usize, cells: usize) -> (usize, usize, f32) {
-    let p = ((i as f32 + 0.5) / GLOW_SCALE as f32 - 0.5).max(0.0);
+// The two cells around a pixel of a grid `step` times finer, and the weight of the second.
+fn taps(i: usize, cells: usize, step: usize) -> (usize, usize, f32) {
+    let p = ((i as f32 + 0.5) / step as f32 - 0.5).max(0.0);
     let a = (p as usize).min(cells - 1);
     (a, (a + 1).min(cells - 1), p - a as f32)
 }
@@ -547,15 +621,20 @@ struct Backdrop(Child);
 impl Backdrop {
     // ffmpeg loops a still picture only with `-loop 1`: with `-stream_loop` it sends no frame.
     // Other inputs refuse `-loop`, so its error is hidden and the second try shows the errors.
-    fn open(b: &Background) -> Result<Backdrop, String> {
-        Backdrop::start(b, ["-loop", "1"], Stdio::null())
-            .or_else(|_| Backdrop::start(b, ["-stream_loop", "-1"], Stdio::inherit()))
+    fn open(b: &Background, size: Size) -> Result<Backdrop, String> {
+        Backdrop::start(b, size, ["-loop", "1"], Stdio::null())
+            .or_else(|_| Backdrop::start(b, size, ["-stream_loop", "-1"], Stdio::inherit()))
     }
 
-    fn start(b: &Background, looped: [&str; 2], errors: Stdio) -> Result<Backdrop, String> {
-        let level = b.level;
+    fn start(
+        b: &Background,
+        size: Size,
+        looped: [&str; 2],
+        errors: Stdio,
+    ) -> Result<Backdrop, String> {
+        let (level, width, height) = (b.level, size.width, size.height);
         let filter = format!(
-            "fps={FPS},scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,crop={WIDTH}:{HEIGHT},\
+            "fps={FPS},scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},\
              lutrgb=r=val*{level}:g=val*{level}:b=val*{level}"
         );
         let decoder = ffmpeg()
@@ -569,7 +648,7 @@ impl Backdrop {
             .map_err(|e| format!("cannot start ffmpeg: {e}. {NO_FFMPEG}"))?;
         let mut backdrop = Backdrop(decoder);
         backdrop
-            .read(&mut Frame::new())
+            .read(&mut Frame::new(size))
             .map_err(|_| format!("cannot read {} as a picture or a video", b.file.display()))?;
         Ok(backdrop)
     }
@@ -580,7 +659,7 @@ impl Backdrop {
             .stdout
             .as_mut()
             .ok_or("cannot read the background from ffmpeg")?;
-        out.read_exact(&mut frame.0)
+        out.read_exact(&mut frame.px)
             .map_err(|e| format!("cannot read the background from ffmpeg: {e}"))
     }
 }
@@ -600,6 +679,7 @@ struct Timed {
 }
 
 struct Scene {
+    size: Size,
     keyboard_top: usize,
     hands: Hands,
     sheet: Option<(Sheet, usize)>,
@@ -608,7 +688,8 @@ struct Scene {
     black_before: Vec<u32>,
     notes: Vec<Timed>,
     // The times when the pedal is down.
-    pedal: Vec<(f64, f64)>,
+    pedal: Vec<PedalSpan>,
+    pedal_line: f64,
     bars: Vec<f64>,
 }
 
@@ -668,7 +749,7 @@ fn lit_keys(scene: &Scene, now: f64) -> Vec<Lit> {
 
 fn draw(frame: &mut Frame, light: &mut Light, scene: &Scene, now: f64) {
     light.clear();
-    draw_lanes(frame, scene, now);
+    draw_lanes(frame, &mut light.cover, scene, now);
     draw_notes(frame, &mut light.sharp, scene, now);
     let lit = lit_keys(scene, now);
     light_keys(&mut light.on_keys, scene, &lit);
@@ -677,26 +758,42 @@ fn draw(frame: &mut Frame, light: &mut Light, scene: &Scene, now: f64) {
     draw_sparks(&mut light.sharp, scene, now);
     if let Some((sheet, band_top)) = &scene.sheet {
         let staff_colors = [scene.hands.upper, scene.hands.lower];
-        sheet.draw(&mut frame.0, light, WIDTH, *band_top, now, staff_colors);
+        sheet.draw(
+            &mut frame.px,
+            light,
+            scene.size.width,
+            *band_top,
+            now,
+            staff_colors,
+        );
     }
     light.add_to(frame);
 }
 
-fn draw_lanes(frame: &mut Frame, scene: &Scene, now: f64) {
-    let top = scene.keyboard_top;
+fn draw_lanes(frame: &mut Frame, cover: &mut Frame, scene: &Scene, now: f64) {
+    let (top, s) = (scene.keyboard_top, scene.size);
     let row = |t: f64| row_of(t, now, top).clamp(0.0, top as f64).round() as usize;
-    for &(from, to) in scene.pedal.iter().filter(|p| falling(now, p.0, p.1)) {
-        frame.tint(
-            0,
-            row(to),
-            WIDTH,
-            row(from) - row(to),
-            PEDAL_MARK,
-            PEDAL_TINT,
+    let mut held = scene
+        .pedal
+        .iter()
+        .filter(|p| falling(now, p.from, p.to))
+        .peekable();
+    if held.peek().is_some() {
+        cover_notes(cover, scene, now);
+    }
+    for p in held {
+        let (top_row, bottom_row) = (row(p.to), row(p.from));
+        pedal_mark(
+            frame,
+            cover,
+            top_row,
+            bottom_row - top_row,
+            PEDAL_TINT * p.depth,
         );
-        if from > now {
-            let edge = row(from).saturating_sub(PEDAL_EDGE);
-            frame.tint(0, edge, WIDTH, PEDAL_EDGE, PEDAL_MARK, PEDAL_LINE_TINT);
+        if p.from > now {
+            let edge = s.rows(PEDAL_EDGE);
+            let at = bottom_row.saturating_sub(edge);
+            pedal_mark(frame, cover, at, edge, scene.pedal_line * p.depth);
         }
     }
     let each_c = scene
@@ -705,45 +802,67 @@ fn draw_lanes(frame: &mut Frame, scene: &Scene, now: f64) {
         .zip(LOWEST_KEY..)
         .filter(|(_, n)| n % 12 == 0);
     for (k, _) in each_c {
-        frame.tint(k.x, 0, 1, top, LINE, OCTAVE_LINE_TINT);
+        frame.tint(k.x, 0, s.line, top, LINE, OCTAVE_LINE_TINT);
     }
     for &t in scene.bars.iter().filter(|&&t| falling(now, t, t)) {
-        frame.tint(0, row(t), WIDTH, 1, LINE, BAR_LINE_TINT);
+        frame.tint(0, row(t), s.width, s.line, LINE, BAR_LINE_TINT);
     }
-    let pedal_down = scene
-        .pedal
-        .iter()
-        .any(|&(from, to)| from <= now && now < to);
-    if pedal_down {
-        let strip = top - PEDAL_STRIP;
-        frame.tint(0, strip, WIDTH, PEDAL_STRIP, PEDAL_MARK, PEDAL_LINE_TINT);
+    let pedal_down = scene.pedal.iter().find(|p| p.from <= now && now < p.to);
+    if let Some(p) = pedal_down {
+        let strip = s.rows(PEDAL_STRIP);
+        pedal_mark(frame, cover, top - strip, strip, scene.pedal_line * p.depth);
+    }
+}
+
+// A pedal mark across the frame, behind the falling notes (`cover_notes`).
+fn pedal_mark(frame: &mut Frame, cover: &Frame, y: usize, h: usize, alpha: f64) {
+    let width = frame.width;
+    frame.each(0, y, width, h, |px, col, row| {
+        let behind = 1.0 - f64::from(cover.px[(row * width + col) * 3]) / 255.0;
+        mix(px, PEDAL_MARK, alpha * behind);
+    });
+}
+
+fn note_area(scene: &Scene, n: &Timed, now: f64) -> Area {
+    let (k, s, top) = (&scene.keys[n.key], scene.size, scene.keyboard_top);
+    Area {
+        left: k.x as f64 + s.px(1.0),
+        top: row_of(n.off, now, top),
+        right: (k.x + k.width) as f64 - s.px(1.0),
+        bottom: row_of(n.on, now, top),
+    }
+}
+
+// How much the falling notes cover each pixel, from 0 to 255, in the first byte of the pixel.
+fn cover_notes(cover: &mut Frame, scene: &Scene, now: f64) {
+    let (top, radius) = (scene.keyboard_top, scene.size.px(NOTE_RADIUS));
+    cover.fill(0, 0, cover.width, top, [0; 3]);
+    for n in scene.notes.iter().filter(|n| falling(now, n.on, n.off)) {
+        cover.around(note_area(scene, n, now), radius, 1.0, top, |px, d, _, _| {
+            px[0] = px[0].max((255.0 * coverage(d, 1.0)).round() as u8);
+        });
     }
 }
 
 fn draw_notes(frame: &mut Frame, light: &mut Frame, scene: &Scene, now: f64) {
-    let top = scene.keyboard_top;
+    let (top, s) = (scene.keyboard_top, scene.size);
+    let (radius, reach, width) = (s.px(NOTE_RADIUS), s.px(NOTE_INNER_REACH), s.px(NOTE_LINE));
     for black in [false, true] {
         let visible = scene.notes.iter().filter(|n| falling(now, n.on, n.off));
         for n in visible.filter(|n| scene.keys[n.key].black == black) {
-            let k = &scene.keys[n.key];
-            let area = Area {
-                left: k.x as f64 + 1.0,
-                top: row_of(n.off, now, top),
-                right: (k.x + k.width) as f64 - 1.0,
-                bottom: row_of(n.on, now, top),
-            };
-            frame.around(area, NOTE_RADIUS, 1.0, top, |px, d, _, _| {
+            let area = note_area(scene, n, now);
+            frame.around(area, radius, 1.0, top, |px, d, _, _| {
                 mix(px, SHADOW, NOTE_BACKING * coverage(d, 1.0));
             });
             let edge = lighten(n.color, NOTE_EDGE_LIGHT);
-            light.around(area, NOTE_RADIUS, 1.0, top, |px, d, _, _| {
-                let inner = (1.0 + d / NOTE_INNER_REACH).max(0.0).powi(2);
+            light.around(area, radius, 1.0, top, |px, d, _, _| {
+                let inner = (1.0 + d / reach).max(0.0).powi(2);
                 add(
                     px,
                     n.color,
                     (NOTE_FILL + NOTE_INNER_GLOW * inner) * coverage(d, 1.0),
                 );
-                let ring = (d + NOTE_LINE / 2.0).abs() - NOTE_LINE / 2.0;
+                let ring = (d + width / 2.0).abs() - width / 2.0;
                 add(px, edge, NOTE_EDGE_LEVEL * coverage(ring, 1.0));
             });
         }
@@ -751,44 +870,47 @@ fn draw_notes(frame: &mut Frame, light: &mut Frame, scene: &Scene, now: f64) {
 }
 
 fn light_keys(on_keys: &mut [[f32; 3]], scene: &Scene, lit: &[Lit]) {
+    let s = scene.size;
+    let scale = s.scale as f32;
+    let (above, falloff, reach) = (
+        LIGHT_ABOVE * scale,
+        LIGHT_FALLOFF * scale,
+        LIGHT_REACH * scale,
+    );
     let hit = HIT_GLOW.map(|c| f32::from(c) / 255.0);
-    for (row, line) in on_keys.chunks_exact_mut(WIDTH).enumerate() {
-        let depth = row as f32 / KEYBOARD_HEIGHT as f32;
+    for (row, line) in on_keys.chunks_exact_mut(s.width).enumerate() {
+        let depth = row as f32 / s.keyboard as f32;
         let spill = HIT_SPILL * (-depth * HIT_SPILL_FALL).exp();
         line.fill(std::array::from_fn(|i| AMBIENT[i] + spill * hit[i]));
     }
     for (k, l) in scene.keys.iter().zip(lit).filter(|(_, l)| l.level > 0.0) {
         let color = l.color.map(|c| f32::from(c) / 255.0);
         let lx = k.x as f32 + k.width as f32 / 2.0;
-        let front = if k.black {
-            BLACK_KEY_HEIGHT
-        } else {
-            KEYBOARD_HEIGHT
-        } as f32;
-        let from = (lx - LIGHT_REACH).max(0.0) as usize;
-        let to = ((lx + LIGHT_REACH) as usize).min(WIDTH);
+        let front = if k.black { s.black_key } else { s.keyboard } as f32;
+        let from = (lx - reach).max(0.0) as usize;
+        let to = ((lx + reach) as usize).min(s.width);
         let level = l.level as f32;
-        for (row, line) in on_keys.chunks_exact_mut(WIDTH).enumerate() {
+        for (row, line) in on_keys.chunks_exact_mut(s.width).enumerate() {
             let y = row as f32 + 0.5;
-            let back = row < BLACK_KEY_HEIGHT;
+            let back = row < s.black_key;
             for (col, px) in line.iter_mut().enumerate().take(to).skip(from) {
                 let x = col as f32 + 0.5;
                 let on_black_key = back && black_column(scene, col);
                 let impact_open = if on_black_key {
                     1.0
                 } else {
-                    1.0 - shadow(scene, lx, -LIGHT_ABOVE, x, y)
+                    1.0 - shadow(scene, lx, -above, x, y)
                 };
-                let d = (x - lx).hypot(y + LIGHT_ABOVE) / LIGHT_FALLOFF;
+                let d = (x - lx).hypot(y + above) / falloff;
                 let impact = POINT_LIGHT * impact_open / (1.0 + d * d);
                 let blocked = back && !on_black_key && black_between(scene, k, col);
                 // Past a black key, only the part of the glow in front of the black keys reaches.
                 let dy = if blocked {
-                    BLACK_KEY_HEIGHT as f32 - y
+                    s.black_key as f32 - y
                 } else {
                     (y - front).max(0.0)
                 };
-                let d = (x - lx).hypot(dy) / LIGHT_FALLOFF;
+                let d = (x - lx).hypot(dy) / falloff;
                 let body = BODY_LIGHT / (1.0 + d * d);
                 let f = level * (impact + body);
                 for (v, c) in px.iter_mut().zip(color) {
@@ -823,13 +945,14 @@ fn shadow(scene: &Scene, lx: f32, ly: f32, x: f32, y: f32) -> f32 {
     }
     let low = 1.0 - BLACK_KEY_RISE / LIGHT_HEIGHT;
     let from = low.max(-ly / (y - ly));
-    let to = ((BLACK_KEY_HEIGHT as f32 - ly) / (y - ly)).min(1.0);
+    let width = scene.size.width;
+    let to = ((scene.size.black_key as f32 - ly) / (y - ly)).min(1.0);
     if to <= from {
         return 0.0;
     }
     let (xa, xb) = (lx + (x - lx) * from, lx + (x - lx) * to);
-    let a = (xa.min(xb).max(0.0) as usize).min(WIDTH - 1);
-    let b = (xa.max(xb).ceil() as usize).clamp(a + 1, WIDTH);
+    let a = (xa.min(xb).max(0.0) as usize).min(width - 1);
+    let b = (xa.max(xb).ceil() as usize).clamp(a + 1, width);
     (scene.black_before[b] - scene.black_before[a]) as f32 / (b - a) as f32
 }
 
@@ -853,61 +976,62 @@ fn emission(l: &Lit) -> [f32; 3] {
 }
 
 fn draw_keyboard(frame: &mut Frame, on_keys: &[[f32; 3]], scene: &Scene, lit: &[Lit]) {
-    let top = scene.keyboard_top;
-    let bottom = top + KEYBOARD_HEIGHT;
-    let light_at = |col: usize, row: usize| on_keys[(row - top) * WIDTH + col];
+    let (top, s) = (scene.keyboard_top, scene.size);
+    let bottom = top + s.keyboard;
+    let light_at = |col: usize, row: usize| on_keys[(row - top) * s.width + col];
     let keys = scene.keys.iter().zip(lit);
     for (k, l) in keys.clone().filter(|(k, _)| !k.black) {
         let given = emission(l);
-        let lip_top = bottom - WHITE_LIP;
-        frame.each(k.x, top, k.width, KEYBOARD_HEIGHT, |px, col, row| {
-            let t = (row - top) as f64 / KEYBOARD_HEIGHT as f64;
+        let lip_top = bottom - s.rows(WHITE_LIP);
+        frame.each(k.x, top, k.width, s.keyboard, |px, col, row| {
+            let t = (row - top) as f64 / s.keyboard as f64;
             let surface = match () {
                 () if row == lip_top => GAP,
                 () if row > lip_top => shade(WHITE, 0.7),
-                () if col == k.x + 1 => lighten(WHITE, 0.4),
+                () if col > k.x && col <= k.x + s.line => lighten(WHITE, 0.4),
                 () => shade(WHITE, 0.9 + 0.1 * t),
             };
             px.copy_from_slice(&shine(surface, light_at(col, row), given));
         });
-        frame.fill(k.x, top, 1, KEYBOARD_HEIGHT, GAP);
+        frame.fill(k.x, top, s.line, s.keyboard, GAP);
     }
+    let soft = s.px(KEY_SHADOW_SOFT);
     for k in scene.keys.iter().filter(|k| k.black) {
         let area = Area {
-            left: (k.x + 2) as f64,
+            left: k.x as f64 + s.px(2.0),
             top: top as f64,
-            right: (k.x + k.width + 5) as f64,
-            bottom: (top + BLACK_KEY_HEIGHT + 6) as f64,
+            right: (k.x + k.width) as f64 + s.px(5.0),
+            bottom: (top + s.black_key) as f64 + s.px(6.0),
         };
-        frame.around(area, 4.0, KEY_SHADOW_SOFT, bottom, |px, d, _, _| {
-            mix(px, SHADOW, KEY_SHADOW_ALPHA * coverage(d, KEY_SHADOW_SOFT));
+        frame.around(area, s.px(4.0), soft, bottom, |px, d, _, _| {
+            mix(px, SHADOW, KEY_SHADOW_ALPHA * coverage(d, soft));
         });
     }
     let reflection = BLACK_REFLECTION.map(|c| f32::from(c) / 255.0);
     // The light a black key gives back: its gloss, the hit line on its top rows, and its own.
     let black_given = |l: &Lit, light: [f32; 3], row: usize| -> [f32; 3] {
         let own = emission(l);
-        let near_top = 1.0 - ((row - top) as f32 / REFLECTION_ROWS as f32).min(1.0);
+        let near_top = 1.0 - ((row - top) as f32 / s.rows(REFLECTION_ROWS) as f32).min(1.0);
         std::array::from_fn(|i| BLACK_GLOSS * light[i] + 0.5 * near_top * reflection[i] + own[i])
     };
     for (k, l) in keys.filter(|(k, _)| k.black) {
-        let key_bottom = (top + BLACK_KEY_HEIGHT) as f64;
+        let key_bottom = (top + s.black_key) as f64;
         let (left, right) = (k.x as f64, (k.x + k.width) as f64);
         let body = Area {
             left,
-            top: top as f64 - 8.0,
+            top: top as f64 - s.px(8.0),
             right,
             bottom: key_bottom,
         };
-        frame.around(body, 3.0, 1.0, bottom, |px, d, col, row| {
+        frame.around(body, s.px(3.0), 1.0, bottom, |px, d, col, row| {
             if row < top {
                 return;
             }
-            let t = (row - top) as f64 / BLACK_KEY_HEIGHT as f64;
+            let t = (row - top) as f64 / s.black_key as f64;
             let edge = col as f64 + 0.5 - left;
             let surface = match () {
-                () if edge < 2.0 => lighten(BLACK, 0.12),
-                () if edge > right - left - 1.0 => shade(BLACK, 0.6),
+                () if edge < s.px(2.0) => lighten(BLACK, 0.12),
+                () if edge > right - left - s.px(1.0) => shade(BLACK, 0.6),
                 () => shade(BLACK, 0.8 + 0.6 * t),
             };
             let light = light_at(col, row);
@@ -917,14 +1041,14 @@ fn draw_keyboard(frame: &mut Frame, on_keys: &[[f32; 3]], scene: &Scene, lit: &[
                 coverage(d, 1.0),
             );
         });
-        let cap_height = BLACK_LIP as f64;
+        let cap_height = s.px(BLACK_LIP as f64);
         let cap = Area {
-            left: left + 2.0,
-            top: key_bottom - cap_height - 2.0,
-            right: right - 2.0,
-            bottom: key_bottom - 1.0,
+            left: left + s.px(2.0),
+            top: key_bottom - cap_height - s.px(2.0),
+            right: right - s.px(2.0),
+            bottom: key_bottom - s.px(1.0),
         };
-        frame.around(cap, 4.0, 1.0, bottom, |px, d, col, row| {
+        frame.around(cap, s.px(4.0), 1.0, bottom, |px, d, col, row| {
             let t = (row as f64 + 0.5 - cap.top) / cap_height;
             let surface = lighten(BLACK_FRONT, 0.3 * (1.0 - t).clamp(0.0, 1.0));
             let light = light_at(col, row);
@@ -938,28 +1062,22 @@ fn draw_keyboard(frame: &mut Frame, on_keys: &[[f32; 3]], scene: &Scene, lit: &[
 }
 
 fn draw_key_light(light: &mut Light, scene: &Scene, lit: &[Lit]) {
-    let top = scene.keyboard_top;
+    let (top, s) = (scene.keyboard_top, scene.size);
     let line = top as f64;
-    light.sharp.light(
-        0,
-        top.saturating_sub(1),
-        WIDTH,
-        HIT_LINE_WIDTH,
-        HIT_LINE,
-        1.0,
-    );
-    light.sharp.light(0, top, WIDTH, 1, [255; 3], HIT_CORE);
-    light.glow_box(0.0, line - 3.0, WIDTH as f64, 7.0, HIT_GLOW, HIT_GLOW_GAIN);
+    let hit = s.rows(HIT_LINE_WIDTH);
+    let width = s.width;
+    light
+        .sharp
+        .light(0, top.saturating_sub(hit / 2), width, hit, HIT_LINE, 1.0);
+    light.sharp.light(0, top, width, s.line, [255; 3], HIT_CORE);
+    let glow = (line - s.px(3.0), s.px(7.0));
+    light.glow_box(0.0, glow.0, width as f64, glow.1, HIT_GLOW, HIT_GLOW_GAIN);
     for (k, l) in scene.keys.iter().zip(lit).filter(|(_, l)| l.level > 0.0) {
-        let height = if k.black {
-            BLACK_KEY_HEIGHT
-        } else {
-            KEYBOARD_HEIGHT
-        } as f64;
+        let height = if k.black { s.black_key } else { s.keyboard } as f64;
         let (x, width) = (k.x as f64, k.width as f64);
         light.glow_box(x, line, width, height, l.color, KEY_GLOW_GAIN * l.level);
         let spot = HIT_POINT_KEYS * width;
-        let rows = HIT_POINT_ROWS as f64;
+        let rows = s.px(HIT_POINT_ROWS as f64);
         let left = x + width / 2.0 - spot / 2.0;
         light.glow_box(
             left,
@@ -974,7 +1092,7 @@ fn draw_key_light(light: &mut Light, scene: &Scene, lit: &[Lit]) {
 
 // Sparks rise from the hit line at each press, and fewer while the key is held.
 fn draw_sparks(light: &mut Frame, scene: &Scene, now: f64) {
-    let line = scene.keyboard_top as f64;
+    let (line, s) = (scene.keyboard_top as f64, scene.size);
     let active = scene.notes.iter().enumerate();
     for (i, n) in active.filter(|(_, n)| n.on <= now && now < n.off + SPARK_LIFE) {
         let k = &scene.keys[n.key];
@@ -990,9 +1108,9 @@ fn draw_sparks(light: &mut Frame, scene: &Scene, now: f64) {
             };
             for j in 0..count {
                 let [a, b, c, d] = random((i as u64) << 24 | burst << 8 | j);
-                let x = k.x as f64 + a * k.width as f64 + (b - 0.5) * SPARK_DRIFT * age;
-                let rise = SPARK_RISE * (0.3 + c) * age * (1.0 - age / (2.0 * SPARK_LIFE));
-                let radius = 1.0 + d * 1.5;
+                let x = k.x as f64 + a * k.width as f64 + (b - 0.5) * s.px(SPARK_DRIFT) * age;
+                let rise = s.px(SPARK_RISE) * (0.3 + c) * age * (1.0 - age / (2.0 * SPARK_LIFE));
+                let radius = s.px(1.0 + d * 1.5);
                 let fade = (1.0 - age / SPARK_LIFE).powi(2);
                 let y = line - rise;
                 let dot = Area {
@@ -1001,7 +1119,7 @@ fn draw_sparks(light: &mut Frame, scene: &Scene, now: f64) {
                     right: x + radius,
                     bottom: y + radius,
                 };
-                light.around(dot, radius, 1.5, HEIGHT, |px, d, _, _| {
+                light.around(dot, radius, 1.5, s.height, |px, d, _, _| {
                     add(px, color, fade * coverage(d, 1.5));
                 });
             }
@@ -1029,21 +1147,33 @@ fn timed(p: &Performance, hands: &Hands, played: &Played) -> Option<Timed> {
     })
 }
 
-fn pedal_spans(p: &Performance, end: f64) -> Vec<(f64, f64)> {
+#[derive(Clone, Copy)]
+struct PedalSpan {
+    from: f64,
+    to: f64,
+    // How far the pedal is down, from 0 to 1: a half pedal is drawn fainter.
+    depth: f64,
+}
+
+fn pedal_spans(p: &Performance, end: f64) -> Vec<PedalSpan> {
     let mut spans = Vec::new();
-    let mut pressed: Option<f64> = None;
+    let mut pressed: Option<(f64, u8)> = None;
+    let span = |(from, value): (f64, u8), to| PedalSpan {
+        from,
+        to,
+        depth: f64::from(value) / 127.0,
+    };
     for &(tick, value) in &p.pedal {
         let t = seconds(&p.tempo, tick);
-        match (pressed, value >= 64) {
-            (None, true) => pressed = Some(t),
-            (Some(from), false) => {
-                spans.push((from, t));
-                pressed = None;
-            }
-            (None, false) | (Some(_), true) => {}
+        if pressed.is_some_and(|(_, v)| v == value) {
+            continue;
+        }
+        spans.extend(pressed.take().map(|s| span(s, t)));
+        if value > 0 {
+            pressed = Some((t, value));
         }
     }
-    spans.extend(pressed.map(|from| (from, end)));
+    spans.extend(pressed.map(|s| span(s, end)));
     spans
 }
 
@@ -1073,28 +1203,56 @@ fn timed_bars(p: &Performance, src: &sheet::Source) -> Vec<TimedBar> {
 }
 
 // The rows of the falling notes and the keyboard, and the sheet with the top of its band.
-fn layout(p: &Performance, src: Option<&sheet::Source>, hands: Hands) -> Result<Scene, String> {
+fn layout(
+    p: &Performance,
+    src: Option<&sheet::Source>,
+    hands: Hands,
+    size: Size,
+) -> Result<Scene, String> {
+    let above_keys = size.height - size.keyboard;
     let Some(src) = src else {
-        return Ok(scene(HEIGHT - KEYBOARD_HEIGHT, None, hands));
+        return Ok(scene(size, above_keys, None, hands));
     };
-    let slot = (HEIGHT as f64 * SHEET_PART) as usize;
-    let sheet = sheet::prepare(src, &timed_bars(p, src), WIDTH, slot)?;
+    let slot = (size.height as f64 * SHEET_PART) as usize;
+    let heard = sheet::Heard {
+        keys: p
+            .notes
+            .iter()
+            .map(|n| {
+                let at = |tick: f64| seconds(&p.tempo, tick);
+                (i32::from(n.key), at(n.on), at(n.off))
+            })
+            .collect(),
+        pedal: pedal_spans(p, f64::INFINITY)
+            .iter()
+            .map(|s| (s.from, s.to))
+            .collect(),
+    };
+    let sheet = sheet::prepare(
+        src,
+        &timed_bars(p, src),
+        &heard,
+        size.width,
+        slot,
+        size.scale,
+    )?;
     let band = sheet.height();
     Ok(match src.place {
         Place::Below => scene(
-            HEIGHT - band - KEYBOARD_HEIGHT,
-            Some((sheet, HEIGHT - band)),
+            size,
+            above_keys - band,
+            Some((sheet, size.height - band)),
             hands,
         ),
-        Place::Top => scene(HEIGHT - KEYBOARD_HEIGHT, Some((sheet, 0)), hands),
+        Place::Top => scene(size, above_keys, Some((sheet, 0)), hands),
     })
 }
 
-fn scene(keyboard_top: usize, sheet: Option<(Sheet, usize)>, hands: Hands) -> Scene {
-    let keys = keys();
-    let mut black = vec![0; WIDTH];
+fn scene(size: Size, keyboard_top: usize, sheet: Option<(Sheet, usize)>, hands: Hands) -> Scene {
+    let keys = keys(size.width);
+    let mut black = vec![0; size.width];
     for k in keys.iter().filter(|k| k.black) {
-        black[k.x..(k.x + k.width).min(WIDTH)].fill(1);
+        black[k.x..(k.x + k.width).min(size.width)].fill(1);
     }
     let black_before = std::iter::once(0)
         .chain(black.iter().scan(0, |sum, b| {
@@ -1103,6 +1261,7 @@ fn scene(keyboard_top: usize, sheet: Option<(Sheet, usize)>, hands: Hands) -> Sc
         }))
         .collect();
     Scene {
+        size,
         keyboard_top,
         hands,
         sheet,
@@ -1110,6 +1269,7 @@ fn scene(keyboard_top: usize, sheet: Option<(Sheet, usize)>, hands: Hands) -> Sc
         black_before,
         notes: Vec::new(),
         pedal: Vec::new(),
+        pedal_line: PEDAL_LINE_TINT,
         bars: Vec::new(),
     }
 }
@@ -1127,7 +1287,7 @@ fn draw_all(
     let threads = (cores / 2).clamp(1, MAX_DRAW_THREADS);
     let failed = || "a drawing thread failed".to_string();
     let mut write = |frame: &Frame| {
-        out.write_all(&frame.0)
+        out.write_all(&frame.px)
             .map_err(|e| format!("cannot write the frames to ffmpeg: {e}"))
     };
     std::thread::scope(|s| {
@@ -1136,7 +1296,7 @@ fn draw_all(
                 let (job, jobs) = mpsc::channel::<(f64, Frame)>();
                 let (done, finished) = mpsc::channel::<Frame>();
                 s.spawn(move || {
-                    let mut light = Light::new();
+                    let mut light = Light::new(scene.size);
                     for (now, mut frame) in jobs {
                         draw(&mut frame, &mut light, scene, now);
                         if done.send(frame).is_err() {
@@ -1150,7 +1310,7 @@ fn draw_all(
         for i in 0..frames {
             let (job, finished) = &lanes[i % threads];
             let mut frame = if i < threads {
-                Frame::new()
+                Frame::new(scene.size)
             } else {
                 let drawn = finished.recv().map_err(|_| failed())?;
                 write(&drawn)?;
@@ -1158,7 +1318,7 @@ fn draw_all(
             };
             match backdrop.as_mut() {
                 Some(b) => b.read(&mut frame)?,
-                None => frame.fill(0, 0, WIDTH, HEIGHT, BACKGROUND),
+                None => frame.fill(0, 0, scene.size.width, scene.size.height, BACKGROUND),
             }
             job.send((i as f64 / FPS - LEAD_IN, frame))
                 .map_err(|_| failed())?;
@@ -1177,8 +1337,11 @@ pub fn render(
     hands: &Hands,
     sheet: Option<&sheet::Source>,
     background: Option<&Background>,
+    resolution: Resolution,
+    pedal_line: f64,
     out: &Path,
 ) -> Result<(), String> {
+    let size = Size::new(resolution);
     let end = seconds(&p.tempo, p.end);
     let mut notes: Vec<Timed> = p.notes.iter().filter_map(|n| timed(p, hands, n)).collect();
     let mut next_on = [f64::INFINITY; 88];
@@ -1190,14 +1353,15 @@ pub fn render(
     let scene = Scene {
         notes,
         pedal: pedal_spans(p, end),
+        pedal_line,
         bars: p.bars.iter().map(|b| seconds(&p.tempo, b.start)).collect(),
-        ..layout(p, sheet, *hands)?
+        ..layout(p, sheet, *hands, size)?
     };
-    let mut backdrop = background.map(Backdrop::open).transpose()?;
-    let size = format!("{WIDTH}x{HEIGHT}");
+    let mut backdrop = background.map(|b| Backdrop::open(b, size)).transpose()?;
+    let frame_size = format!("{}x{}", size.width, size.height);
     let mut encoder = ffmpeg()
         .args(["-f", "rawvideo", "-pix_fmt", "rgb24"])
-        .args(["-s", &size, "-r", &FPS.to_string(), "-i", "-"])
+        .args(["-s", &frame_size, "-r", &FPS.to_string(), "-i", "-"])
         // YouTube encodes every upload again: a cleaner source keeps the soft glows free of blocks.
         .args(["-c:v", "libx264", "-preset", "slow", "-crf", "16"])
         .args(["-pix_fmt", "yuv420p", "-an"])
@@ -1207,7 +1371,7 @@ pub fn render(
         .map_err(|e| format!("cannot start ffmpeg: {e}. {NO_FFMPEG}"))?;
     let written = {
         let stdin = encoder.stdin.as_mut().ok_or("cannot write to ffmpeg")?;
-        let frames = ((LEAD_IN + end) * FPS).ceil() as usize;
+        let frames = ((LEAD_IN + end + TAIL) * FPS).ceil() as usize;
         draw_all(&scene, backdrop.as_mut(), frames, stdin)
     };
     drop(encoder.stdin.take());
@@ -1219,15 +1383,20 @@ pub fn render(
     }
 }
 
-// The video of `render` with the audio of `wav`, which starts after the lead-in.
+// YouTube encodes every upload again; this is the stereo AAC rate that it recommends.
+const AAC_RATE: &str = "384k";
+
+// The video of `render` with the audio of `wav`, which starts after the lead-in; silence pads the audio to the end of the video.
 pub fn mux(video: &Path, wav: &Path, out: &Path) -> Result<(), String> {
-    let delay = format!("adelay={}:all=1", LEAD_IN * 1000.0);
+    let delay = format!("adelay={}:all=1,apad", LEAD_IN * 1000.0);
     let status = ffmpeg()
         .arg("-i")
         .arg(video)
         .arg("-i")
         .arg(wav)
-        .args(["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-af", &delay])
+        .args([
+            "-c:v", "copy", "-c:a", "aac", "-b:a", AAC_RATE, "-af", &delay,
+        ])
         .args(["-shortest", "-movflags", "+faststart"])
         .arg(out)
         .status()

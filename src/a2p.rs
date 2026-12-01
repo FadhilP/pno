@@ -34,10 +34,11 @@ pub fn run(args: &[OsString]) -> Result<i32, String> {
             .map_err(|e| format!("cannot write {}: {e}", stamp.display()))?;
     }
 
-    // a2p.py runs this pno, not another one on the PATH
+    // a2p.py runs this pno, not another one on the PATH; PYTHONUTF8 keeps redirected stdout UTF-8 on Windows
     let status = Command::new(&python)
         .arg(&script)
         .args(args)
+        .env("PYTHONUTF8", "1")
         .envs(std::env::current_exe().map(|exe| ("PNO_EXE", exe)))
         .status()
         .map_err(|e| format!("cannot start {}: {e}", python.display()))?;

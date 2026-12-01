@@ -39,6 +39,35 @@ fn export(file: &std::path::Path, name: &str) -> String {
 }
 
 #[test]
+fn a_score_with_no_beam_marks_exports_the_beams_that_musescore_draws() {
+    // MuseScore ignores <stem> in a file with no <beam>, so the stem of C5 needs these beams.
+    let dir = temp_dir("export-default-beams");
+    let text_in = "@ format=1\n\n1 rh | C5:down D5 | E5 F5 | G5 A5 B5 C6 | r D6 |\n1 lh | R |\n";
+    let f = write(&dir, "b.pno", text_in);
+    let xml = export(&f, "default-beams");
+    let doc = parse(&xml);
+    let beams: Vec<String> = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("note") && text(*n, "staff") == "1")
+        .map(|n| {
+            n.children()
+                .find(|c| c.has_tag_name("beam") && c.attribute("number") == Some("1"))
+                .and_then(|c| c.text())
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect();
+    let group = ["begin", "continue", "continue", "end"];
+    let want: Vec<&str> = group
+        .iter()
+        .chain(&group)
+        .chain(&["", ""])
+        .copied()
+        .collect();
+    assert_eq!(beams, want);
+}
+
+#[test]
 fn test_score_export_equals_the_original() {
     let original = std::fs::read_to_string(root().join("tests/fixtures/tristesse.musicxml"))
         .expect("original score");

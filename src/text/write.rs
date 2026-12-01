@@ -4,7 +4,8 @@ use crate::frac::Frac;
 use crate::model::{
     AccDisplay, ArpKind, Articulation, Attr, Bar, BarLayout, Clef, Dyn, El, ElKind, Event,
     GlissLine, Grace, GroupHead, Hairpin, Head, Lane, Metronome, Note, OrnamentKind, Ottava, Pedal,
-    PitchMark, Place, Score, Slurs, Staff, Tempo, TempoMark, TextFrame, Tok, TokMark, TupletLook,
+    PitchMark, Place, RollStart, Score, Slurs, Staff, Tempo, TempoMark, TextFrame, Tok, TokMark,
+    TupletLook,
 };
 use crate::text::attr::{escape, fmt_num, fmt_signed};
 
@@ -348,6 +349,7 @@ fn tok_text(lane: Lane, t: &Tok) -> String {
         Tok::Event(ev) => event(ev),
         Tok::Pedal(Pedal::Press) => "P".into(),
         Tok::Pedal(Pedal::Change) => "C".into(),
+        Tok::Pedal(Pedal::Half) => "H".into(),
         Tok::Dyn(d) => dyn_text(lane, d),
         Tok::DynText(d) => {
             let level = d
@@ -356,12 +358,12 @@ fn tok_text(lane: Lane, t: &Tok) -> String {
                 .unwrap_or_default();
             format!("{}{level}{}", quote(&d.text), place_text(lane, d.place))
         }
-        Tok::Hairpin(h, p) => {
+        Tok::Hairpin(h, shape, p) => {
             let s = match h {
                 Hairpin::Cresc => "<",
                 Hairpin::Dim => ">",
             };
-            format!("{s}{}", place_text(lane, *p))
+            format!("{s}{}{}", shape.name(), place_text(lane, *p))
         }
         Tok::Text(t) => {
             let frame = match t.frame {
@@ -479,12 +481,19 @@ fn tok_mark_text(m: &TokMark) -> String {
             }
             return s;
         }
-        TokMark::Arp(k) => match k {
-            ArpKind::Plain => "arp",
-            ArpKind::Up => "arpu",
-            ArpKind::Down => "arpd",
-            ArpKind::CrossStaff => "arp2",
-        },
+        TokMark::Arp(k, start) => {
+            let kind = match k {
+                ArpKind::Plain => "arp",
+                ArpKind::Up => "arpu",
+                ArpKind::Down => "arpd",
+                ArpKind::CrossStaff => "arp2",
+            };
+            let on_beat = match start {
+                RollStart::BeforeBeat => "",
+                RollStart::OnBeat => "b",
+            };
+            return format!(":{kind}{on_beat}");
+        }
         TokMark::Small => "small",
         TokMark::Tremolo(n) => return format!(":trem{n}"),
         TokMark::Vel(v) => return format!(":v{}", fmt_signed(*v)),

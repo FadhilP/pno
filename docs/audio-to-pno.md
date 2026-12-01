@@ -117,9 +117,9 @@ The constants are tuned values. Each has a comment with the reason or the test t
 | BTC | Chords | MIT |
 | BS-RoFormer SW (jarredou), through audio-separator | Guitar, piano and other stems | No stated license |
 | BS-RoFormer bowed strings v2 (model by gilliaan, huggingface.co/gilliaan/Stem-Separation-Models), through audio-separator | Strings stem | CC BY-NC-SA 4.0: non-commercial use only, with attribution to gilliaan |
-| BS-RoFormer Mega 53 (ZFTurbo, MVSep; one head a file in huggingface.co/noblebarkrr/BS-Roformer-MVSep-Mega-53-stems), through audio-separator | Brass, woodwinds, organ and synth stems; snare and hi-hat hits | No stated license (the MSST code is MIT) |
+| BS-RoFormer Mega 53 (ZFTurbo, MVSep; one head a file in huggingface.co/noblebarkrr/BS-Roformer-MVSep-Mega-53-stems), through audio-separator | Brass, woodwinds, organ and synth stems | No stated license (the MSST code is MIT) |
 | SheetSage2-Refined (anime-song) | Sung melody, bars and sections (`step sheet`) | MIT code; weights CC BY-NC 4.0 |
-| dettato | Notes of `backing.wav` (`step dt`) | Apache 2.0 |
+| dettato | Notes of `backing.wav` (`step dt`); kick, snare and hi-hat hits (`dettato-drums`, `step drumparts`) | Apache 2.0 |
 | MuScriptor large (Mirelo and Kyutai) | Notes of each instrument of `src.wav` (`step ms`) | MIT code; weights CC BY-NC 4.0 with conditions of use, gated on Hugging Face |
 | librosa pYIN | The pitch of the voice | ISC |
 

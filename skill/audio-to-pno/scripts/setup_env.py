@@ -21,6 +21,17 @@ MODELS = {      # file: (URL, SHA-256)
     # the chord model of `roll` (BTC, MIT license), at a fixed commit
     CACHE / 'btc_model_large_voca.pt': ('https://raw.githubusercontent.com/jayg996/BTC-ISMIR19/2682317be668032e6e4b269ded36adaa2ad57df0/test/btc_model_large_voca.pt',
                                         '1673d23f8f9a55ae7f9e8b80a51da616debb22675b8d8b67ea6ce0ef37b0ab51'),
+    # ChordFormer 5-fold ensemble (upstream ISMIR2019-LVCR MIT; no repo-level LICENSE) at commit 3da11c07
+    CACHE / 'chordformer-s0.sdict': ('https://raw.githubusercontent.com/mwaseemrandhawa/ChordFormer/3da11c078c802b3f5a2ff0f6f8ec184a41537844/cache_data/chordformer_head16(1.0%2C1.0)_s0.best.sdict',
+                                     '2c496ad69036bd58e59a78ec1f42f60c23840c20553f08c8dd8f93b0711f5c57'),
+    CACHE / 'chordformer-s1.sdict': ('https://raw.githubusercontent.com/mwaseemrandhawa/ChordFormer/3da11c078c802b3f5a2ff0f6f8ec184a41537844/cache_data/chordformer_head16(1.0%2C1.0)_s1.best.sdict',
+                                     'c6072f4237bc64472bb0efc5e6ced5a8e76b15fd5a171d6b250fe88029d6647d'),
+    CACHE / 'chordformer-s2.sdict': ('https://raw.githubusercontent.com/mwaseemrandhawa/ChordFormer/3da11c078c802b3f5a2ff0f6f8ec184a41537844/cache_data/chordformer_head16(1.0%2C1.0)_s2.best.sdict',
+                                     '239a96e76da24c0d654739d2657e1f8341dd649cb052ce90437b4b22a8ff6e51'),
+    CACHE / 'chordformer-s3.sdict': ('https://raw.githubusercontent.com/mwaseemrandhawa/ChordFormer/3da11c078c802b3f5a2ff0f6f8ec184a41537844/cache_data/chordformer_head16(1.0%2C1.0)_s3.best.sdict',
+                                     '0e04b933293ad7cb6895c91a63aa6940832adb46a1b895e77afd3d837a24af1b'),
+    CACHE / 'chordformer-s4.sdict': ('https://raw.githubusercontent.com/mwaseemrandhawa/ChordFormer/3da11c078c802b3f5a2ff0f6f8ec184a41537844/cache_data/chordformer_head16(1.0%2C1.0)_s4.best.sdict',
+                                     'e46e18ff3f2b3f8bef8446b744f4b544d4e6d98cf937ae2b98d42bb22b3da906'),
 }
 
 

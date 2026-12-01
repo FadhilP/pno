@@ -611,7 +611,16 @@ fn velocity_offsets(b: &Built) -> Vec<(TokKey, Part, Vec<Option<f64>>)> {
                     part,
                     note: i,
                 });
-                offs.push(Some(round2(t - now)));
+                // A note with an offset gets no hairpin ramp, so its offset is from the level
+                // without it.
+                let off = match round2(t - now) {
+                    0.0 => 0.0,
+                    _ => {
+                        let staff = Analysis::home_staff(leaf.lane);
+                        round2(t - now + a.hairpin_ramp(staff, leaf.bar, leaf.start))
+                    }
+                };
+                offs.push(Some(off));
             }
             out.push((key, part, offs));
         }

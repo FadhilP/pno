@@ -3,9 +3,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::diag::Diag;
 use crate::frac::{Frac, NoteValue};
 use crate::model::{
-    Attr, El, ElKind, Event, GlissLine, GroupHead, Head, Key, Lane, MarkKind, Note, OrnamentKind,
-    Ottava, Pedal, PedalStyle, PhraseMark, Pitch, PitchMark, Place, Score, SlurStart, Slurs, Staff,
-    Tok, TokMark, TupletLook,
+    Attr, Depth, El, ElKind, Event, GlissLine, GroupHead, Hairpin, Head, Key, Lane, MarkKind, Note,
+    OrnamentKind, Ottava, Pedal, PedalStyle, PhraseMark, Pitch, PitchMark, Place, Score, SlurStart,
+    Slurs, Staff, Tok, TokMark, TupletLook,
 };
 use crate::text::write::default_ratio;
 
@@ -77,9 +77,19 @@ pub struct Span<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PedalAction {
-    Start,
+    Start(Depth),
     Stop,
-    Change,
+    Change(Depth),
+}
+
+impl PedalAction {
+    // How far the pedal is down after the action.
+    pub fn depth(self) -> Option<Depth> {
+        match self {
+            PedalAction::Start(d) | PedalAction::Change(d) => Some(d),
+            PedalAction::Stop => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -865,7 +875,7 @@ impl<'a> Analysis<'a> {
             .map(|l| l.els.as_slice())
     }
 
-    fn src_of(&self, bar: usize, lane: Lane) -> usize {
+    pub fn src_of(&self, bar: usize, lane: Lane) -> usize {
         self.score.bars[bar]
             .lines
             .iter()
@@ -1088,16 +1098,20 @@ impl<'a> Analysis<'a> {
                     }
                     Tok::Pedal(p) => {
                         let held = held_until.is_some() || from_prev.is_some();
+                        let depth = match p {
+                            Pedal::Half => Depth::Half,
+                            Pedal::Press | Pedal::Change => Depth::Full,
+                        };
                         let action = match (p, held) {
-                            (Pedal::Change, true) => PedalAction::Change,
+                            (Pedal::Change | Pedal::Half, true) => PedalAction::Change(depth),
                             (Pedal::Press, true) => {
                                 match from_prev {
                                     Some(pb) => self.stop(pb, self.bar_end(pb)),
                                     None => self.stop(b, *start),
                                 }
-                                PedalAction::Start
+                                PedalAction::Start(depth)
                             }
-                            _ => PedalAction::Start,
+                            _ => PedalAction::Start(depth),
                         };
                         self.pedals.push(PedalEvent {
                             bar: b,
@@ -1243,6 +1257,75 @@ impl<'a> Analysis<'a> {
                 .is_some_and(|n| n.has(crate::model::PitchMark::Mute))
     }
 
+    // The change of level from hairpins at this time (SPEC 3.5). In a hairpin it grows in a
+    // straight line; a staff follows its own hairpin, else one of the other staff.
+    pub fn hairpin_ramp(&self, staff: Staff, bar: usize, t: Frac) -> f64 {
+        let at = self.abs(bar, t);
+        let covering: Vec<&Span> = self
+            .hairpins()
+            .filter(|s| self.abs(s.start.0, s.start.1) <= at && at < self.abs(s.end.0, s.end.1))
+            .collect();
+        let own = covering.iter().find(|s| Self::home_staff(s.lane) == staff);
+        let Some(s) = own.or(covering.first()) else {
+            return self.hairpin_carry(staff, at);
+        };
+        let (start, end) = (self.abs(s.start.0, s.start.1), self.abs(s.end.0, s.end.1));
+        let part = (at - start) / (end - start);
+        let carry = self.hairpin_carry(staff, start);
+        let Tok::Hairpin(_, shape, _) = s.tok else {
+            return 0.0;
+        };
+        let done = shape.done(part.num() as f64 / part.den() as f64);
+        let grown = self.hairpin_change(staff, s, carry) * done;
+        (carry + grown).round()
+    }
+
+    fn hairpins(&self) -> impl Iterator<Item = &Span<'a>> {
+        self.spans
+            .iter()
+            .filter(|s| matches!(s.tok, Tok::Hairpin(..)))
+    }
+
+    // The full change of a hairpin: to the level at its end, or by HAIRPIN_STEP when that level
+    // is not louder (or softer) than the level at its start, with `carry` from hairpins before.
+    fn hairpin_change(&self, staff: Staff, s: &Span, carry: f64) -> f64 {
+        let from = self.level_at(staff, s.start.0, s.start.1) + carry;
+        let to = self.level_at(staff, s.end.0, s.end.1);
+        match s.tok {
+            Tok::Hairpin(Hairpin::Cresc, ..) if to > from => to - from,
+            Tok::Hairpin(Hairpin::Cresc, ..) => (from + HAIRPIN_STEP).min(127.0) - from,
+            Tok::Hairpin(Hairpin::Dim, ..) if to < from => to - from,
+            _ => (from - HAIRPIN_STEP).max(1.0) - from,
+        }
+    }
+
+    // After a hairpin with no dynamic mark at its end, its level stays until the next mark.
+    fn hairpin_carry(&self, staff: Staff, at: Frac) -> f64 {
+        let last = self
+            .hairpins()
+            .filter(|s| self.abs(s.end.0, s.end.1) <= at)
+            .max_by_key(|s| self.abs(s.end.0, s.end.1));
+        let Some(s) = last else { return 0.0 };
+        let (start, end) = (self.abs(s.start.0, s.start.1), self.abs(s.end.0, s.end.1));
+        if self.level_mark_in(end, at) {
+            return 0.0;
+        }
+        let carry = self.hairpin_carry(staff, start);
+        carry + self.hairpin_change(staff, s, carry)
+    }
+
+    fn level_mark_in(&self, from: Frac, to: Frac) -> bool {
+        self.spans.iter().any(|s| {
+            let sets_level = match (s.lane, s.tok) {
+                (Lane::Mark(_, MarkKind::Dyn, 1), Tok::Dyn(_)) => true,
+                (Lane::Mark(_, MarkKind::Dyn, 1), Tok::DynText(d)) => d.level.is_some(),
+                _ => false,
+            };
+            let start = self.abs(s.start.0, s.start.1);
+            sets_level && from <= start && start <= to
+        })
+    }
+
     pub fn velocity(&self, r: NoteRef) -> f64 {
         let leaf = &self.leaves[r.leaf];
         let level = self.level_at(Self::home_staff(leaf.lane), leaf.bar, leaf.start);
@@ -1251,6 +1334,23 @@ impl<'a> Analysis<'a> {
             .get(&leaf.lane)
             .copied()
             .unwrap_or(0.0);
+        let (token, note) = self.stated_offsets(r);
+        let ramp = match (token, note) {
+            (None, None) => self.hairpin_ramp(Self::home_staff(leaf.lane), leaf.bar, leaf.start),
+            _ => 0.0,
+        };
+        let sum =
+            level + lane + self.voicing(r) + ramp + token.unwrap_or(0.0) + note.unwrap_or(0.0);
+        if self.muted(r) { 0.0 } else { sum }
+    }
+
+    // A velocity offset written on the note: `:v` on its token, `^v` on the note.
+    pub fn has_stated_velocity(&self, r: NoteRef) -> bool {
+        self.stated_offsets(r) != (None, None)
+    }
+
+    fn stated_offsets(&self, r: NoteRef) -> (Option<f64>, Option<f64>) {
+        let leaf = &self.leaves[r.leaf];
         let token = leaf.event().and_then(|ev| match r.part {
             Part::Main => ev.vel(),
             Part::Grace(g) => ev
@@ -1270,9 +1370,7 @@ impl<'a> Analysis<'a> {
                 .iter()
                 .find_map(vel_of),
         });
-        let note = self.notes_of(r).and_then(Note::vel);
-        let sum = level + lane + self.voicing(r) + token.unwrap_or(0.0) + note.unwrap_or(0.0);
-        if self.muted(r) { 0.0 } else { sum }
+        (token, self.notes_of(r).and_then(Note::vel))
     }
 
     fn chord_of(&self, r: NoteRef) -> Option<&'a [Note]> {
@@ -1342,6 +1440,8 @@ impl<'a> Analysis<'a> {
 }
 
 pub const DEFAULT_VELOCITY: f64 = 68.0;
+// A hairpin with no louder (or softer) mark at its end changes the level by about one mark.
+const HAIRPIN_STEP: f64 = 10.0;
 
 // pno plays a momentary mark for its slot; MusicXML readers play it only at its moment.
 #[derive(Clone, Copy, PartialEq, Eq)]

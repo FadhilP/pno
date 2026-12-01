@@ -167,9 +167,15 @@ struct ExportArgs {
     /// Video: a picture or a video behind the falling notes; it fills the frame, darker, and a video loops
     #[arg(long, value_name = "FILE")]
     background: Option<PathBuf>,
-    /// Video: the brightness of the background, from 0 (black) to 1 (as it is); 0.55 by default
+    /// Video: the brightness of the background, from 0 (black) to 1 (as it is); 0.45 by default
     #[arg(long, value_name = "LEVEL")]
     background_level: Option<f64>,
+    /// Video: the frame size, hd (1920×1080, the default) or 2k (2560×1440)
+    #[arg(long, value_enum, value_name = "SIZE")]
+    resolution: Option<video::Resolution>,
+    /// Video: the opacity of the pedal lines, from 0 (hidden) to 1; 0.38 by default
+    #[arg(long, value_name = "LEVEL")]
+    pedal_level: Option<f64>,
 }
 
 #[derive(Subcommand)]
@@ -491,6 +497,8 @@ struct Sources<'a> {
     reverb: bool,
     hands: video::Hands,
     background: Option<video::Background<'a>>,
+    resolution: video::Resolution,
+    pedal_level: f64,
     xml: Option<String>,
     // The notation without pedal marks, for PDF, PNG, SVG and the other picture formats.
     notation_xml: Option<String>,
@@ -516,6 +524,8 @@ fn export_one(out: &Path, kind: Output, src: &Sources) -> Result<Vec<PathBuf>, S
                     &src.hands,
                     src.sheet.as_ref(),
                     src.background.as_ref(),
+                    src.resolution,
+                    src.pedal_level,
                     &silent,
                 );
                 (sound.join(), picture)
@@ -650,7 +660,7 @@ fn run(cmd: Cmd) -> Result<(), Failure> {
                 humanize: perform::Humanize::Off,
                 shaping: perform::Shaping::Off,
                 bars: None,
-                tail: perform::Tail::None,
+                player: perform::Player::MidiFile,
                 timing: perform::Timing::Notation,
             };
             let p = perform::perform(&a, &opts).map_err(|msg| Failure { code: 1, msg })?;
@@ -711,6 +721,8 @@ fn export(args: ExportArgs) -> Result<(), Failure> {
         sheet,
         background,
         background_level,
+        resolution,
+        pedal_level,
     } = args;
     let score = checked(&file)?;
     let a = analysis::Analysis::new(&score);
@@ -734,6 +746,15 @@ fn export(args: ExportArgs) -> Result<(), Failure> {
     }
     if background_level.is_some_and(|l| !(0.0..=1.0).contains(&l)) {
         return Err(usage("--background-level must be from 0 to 1"));
+    }
+    if resolution.is_some() && !has(Output::Video) {
+        return Err(usage("--resolution applies only to video output"));
+    }
+    if pedal_level.is_some() && !has(Output::Video) {
+        return Err(usage("--pedal-level applies only to video output"));
+    }
+    if pedal_level.is_some_and(|l| !(0.0..=1.0).contains(&l)) {
+        return Err(usage("--pedal-level must be from 0 to 1"));
     }
     if background_level.is_some() && background.is_none() {
         return Err(usage("--background-level needs --background"));
@@ -784,12 +805,12 @@ fn export(args: ExportArgs) -> Result<(), Failure> {
             perform::Humanize::Seed(s)
         }
     };
-    let perform_with = |tail: perform::Tail| {
+    let perform_with = |player: perform::Player| {
         let opts = perform::Options {
             humanize: mode,
             shaping,
             bars: bars.clone(),
-            tail,
+            player,
             timing: perform::Timing::Performed,
         };
         perform::perform(&a, &opts).map_err(|msg| Failure { code: 1, msg })
@@ -801,10 +822,10 @@ fn export(args: ExportArgs) -> Result<(), Failure> {
     };
     let src = Sources {
         plain: has(Output::Midi)
-            .then(|| perform_with(perform::Tail::None))
+            .then(|| perform_with(perform::Player::MidiFile))
             .transpose()?,
         released: sampled_with_sound
-            .then(|| perform_with(perform::Tail::Release))
+            .then(|| perform_with(perform::Player::Sfizz))
             .transpose()?,
         sound: sound.as_deref(),
         reverb: !no_reverb,
@@ -813,6 +834,8 @@ fn export(args: ExportArgs) -> Result<(), Failure> {
             file,
             level: background_level.unwrap_or(video::BACKDROP_LEVEL),
         }),
+        resolution: resolution.unwrap_or_default(),
+        pedal_level: pedal_level.unwrap_or(video::PEDAL_LINE_TINT),
         xml: needs_xml
             .then(|| xml_with(musicxml::PedalMarks::Show))
             .transpose()?,
@@ -838,6 +861,13 @@ fn export(args: ExportArgs) -> Result<(), Failure> {
             code: 1,
             msg: failed.join("\n"),
         });
+    }
+    if let Some(credit) = sound
+        .as_deref()
+        .filter(|_| sampled_with_sound)
+        .and_then(audio::sound_credit)
+    {
+        println!("sound: {credit} (credit it where you publish)");
     }
     if sampled_with_sound && !no_reverb {
         println!(

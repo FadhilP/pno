@@ -103,7 +103,7 @@ The tests use bars 0 to 16 of the same transcription: `tests/fixtures/tristesse.
 |---|---|
 | `rh`, `lh` | Voice 1 of the upper and lower staff. |
 | `rh2`, `lh2` | More voices on the same staff, each with its own rhythm; up to `rh4` and `lh4`. `_` fills the time where the voice has nothing. When a staff has more than one voice lane in a bar, the stems follow the voice: up for the first and third, down for the second and fourth. This is the default, so these stems need no mark. |
-| `ped` | Detailed pedal marks: `P` press, `C` change, `-` hold. See "Pedal" below. |
+| `ped` | Detailed pedal marks: `P` press, `C` change, `H` half pedal, `-` hold. See "Pedal" below. |
 | `ped*` | The pedal rule: a `ped` line that repeats. See "Pedal" below. |
 | `rh.dyn`, `lh.dyn` | Dynamic marks of that staff: `p`, `mf`, `sfz`. Default placement: below the staff. |
 | `rh.dyn2`, `rh.hp2`, `rh.txt2` (and `lh`) | A second mark of that type at the same time on that staff; `rh.dyn3`, `rh.hp3`, `rh.txt3` a third. Present only in the bars that need them. |
@@ -134,6 +134,8 @@ A tuplet group is permitted in each grid lane, for a mark that starts or ends in
 - `P` is a press, `C` a change and `-` a hold. The pedal ends where the `-` run ends.
 - A new `P` during a hold is a stop and a new start.
 - `C` when no pedal is held is the same as `P`. So the rule `ped* | C | - | - | - |` is correct from its first bar.
+- `H` is a half pedal: like `C`, but the pedal goes only half down. The `-` run after it holds it half down. `P` or `C` puts it fully down again.
+- A half pedal plays through sfizz at CC 64 = 50: Accurate-Salamander `sfz_live` plays it half down, Salamander V3 fully down. A MIDI file has CC 64 = 64, so a player that reads CC 64 as on or off plays it as a full pedal. It prints as a normal pedal mark. In MusicXML it is the pedal mark with `<sound damper-pedal="50"/>`; the import reads a `damper-pedal` from 1 to 99 as `H`, and reports a value other than 50.
 - `-` when no pedal is held is an error.
 - A pedal that is down at the end of the file ends at the end of the last bar.
 - Placement: below the lower staff. The import moves a pedal mark of the upper staff, or one above the lower staff, there.
@@ -193,7 +195,8 @@ The velocity of a note is the sum of four levels:
 - **Table of the dynamic marks:** `pppp` 16, `ppp` 26, `pp` 38, `p` 48, `mp` 58, `mf` 68, `f` 80, `ff` 92, `fff` 106, `ffff` 120. Before the first dynamic mark the level is 68. The values are a proposal.
 - **Marks for one moment:** `sf`, `sfz`, `fz`, `rf` and `rfz` (92) and `sffz` (106) apply only to the notes in their slot; then the level before the mark applies again. `fp` (80) and `sfp` (92) apply to the notes in their slot; then the level is that of `p`.
 - **Mark in effect:** a dynamic mark applies to the two staves. When the two `dyn` lanes have a mark in the same slot, each mark applies to its own staff.
-- **No level change:** a mark in a `dyn2` or `dyn3` lane and a hairpin do not change the level. Note offsets give their sound.
+- **No level change:** a mark in a `dyn2` or `dyn3` lane does not change the level.
+- **Hairpin:** a hairpin changes the level from the level at its start to the level of the mark at its end: in a straight line, or with `late` (`<late`) little at first and most near its end, or with `early` (`>early`) most at its start. With x the part of the hairpin's length, the part of the change is x, x² (`late`) or x(2 − x) (`early`). The shape does not change the drawing; MusicXML carries it in the wedge id `pno-hairpin-late-…` or `pno-hairpin-early-…`, and the import reads it back. When that mark is not louder (`<`) or softer (`>`), or there is no mark there, the change is 10, and the new level stays until the next mark. A note with an offset of its own (`:v` or `^v`) keeps its velocity; the hairpin does not change it. A hairpin applies to the two staves; when each staff has one at that time, each staff follows its own. In MusicXML the export writes the velocity of each note under a hairpin, and the import reads a note at that velocity back with no offset.
 - **Range of `vel.p=`:** the level of a note is the table value, at the bar of the note, of the mark that is in effect. So `9 @ vel.p=52` also changes a `p` that is in effect from an earlier bar.
 - **Two marks with one name in one bar:** when a source has two marks with the same name and different velocities in one bar, the import keeps the velocity of the first mark for that bar. It gives the difference as note offsets and names the case in its report. The note velocities stay equal; the velocity of the second mark element does not.
 
@@ -234,7 +237,7 @@ The `phrase` lane gives the phrases that `pno export --phrase` shapes: `5 phrase
 
 - **Drawing:** a `breath` or `caesura` is drawn on the note that ends at its time, in the first voice lane in canonical order that has one. If no note ends there, it is an error. A mark at the start of a bar is drawn on the last note of the bar before.
 - **Sound with `--phrase`:** each phrase has an arch of velocity (6 softer at its ends, 6 louder at 60 % of its length; below velocity 68 the change is in proportion to the velocity, down to half) and of tempo (1 % slower at its start, 1 % faster at its peak, 3 % slower at its end). A section adds half of its own arch. `--phrase=AMOUNT` multiplies the two arches (above 0, at most 4).
-- **Sound with or without `--phrase`:** before a `breath` the last 32nd is held at half the tempo, and before a `caesura` the last 16th at a quarter of the tempo. The note before the mark ends where the hold starts. A fermata on a barline holds the last quarter of the bar at half the tempo.
+- **Sound with or without `--phrase`:** before a `breath` the last 32nd is held at half the tempo, and before a `caesura` the last 16th at a quarter of the tempo. The note before the mark ends where the hold starts. A fermata on a barline holds the last quarter of the bar at half the tempo. A fermata on a note or rest holds the time from the last onset of any lane under it to its end at half the tempo.
 - **No `phrase` line:** `--phrase` finds the phrases from slurs and bar groups. `pno phrase FILE` writes the phrases that it finds as `/` marks, and `//` where a section ends, to correct them.
 - **Round trip:** the export writes `breath` and `caesura` as `<breath-mark/>` and `<caesura/>` in the `<articulations>` of the note. It writes `/` and `//` as `<miscellaneous>` fields `pno-phrase-1`, `pno-phrase-2`, … with the value `<bar index> <time in the bar> <mark>`, for example `4 1/8 /`. The bar index counts from 0, and the time includes the `x` time. The import reads both back.
 
@@ -301,7 +304,7 @@ The `phrase` lane gives the phrases that `pno export --phrase` shapes: `5 phrase
 | `^lv` | A laissez-vibrer tie: a tie with no end note. |
 | `^gl`, `^sl` | A glissando from this pitch to the next chord of the lane: `^gl` is a wavy line, `^sl` a straight line. `^glt` and `^slt` add the text "gliss.". One glissando ends on the outer pitch of that chord in its direction: the top pitch when it goes up, the bottom pitch when it goes down. Several glissandi on one chord end on a chord with one pitch for each, from low to high. |
 | `^v`, `^a`, `^r` | Playback data (section 3.5). The velocity offset of a full token is `:v`. |
-| `^m` | The main note of the chord for the voicing offset (section 3.5). |
+| `^m` | The main note of the chord for the voicing offset (section 3.5). In an upper-staff lane, also the melody note that `--humanize` brings out. |
 | Marks with one value | A pitch takes `^v`, `^a`, `^r`, and `^tu` or `^td`, once at most. |
 
 ### Marks on the full token (`:`)
@@ -312,7 +315,7 @@ The `phrase` lane gives the phrases that `pno export --phrase` shapes: `5 phrase
 | Fermata | `:ferm`, and `:fermi` for the inverted sign below the staff. Also permitted on `r` and `R`. |
 | Ornament | `:tr` trill, `:trl` trill with a wavy line for the full value of the note and of the notes tied to it (a longer line is `:tr` and a `trl` lane), `:mord` mordent (with the stroke), `:pral` inverted mordent (no stroke), `:lmord` and `:lpral` for the long forms, `:turn`, `:iturn` inverted turn, `:dturn` and `:diturn` for a turn between this note and the next. |
 | Accidental on an ornament | The sign directly after the ornament name, with `n` for a natural: `:tr#`, `:trb`, `:trn`. A sign below the ornament is after `/`: `:turn/#`, `:turnb/n` (a flat above and a natural below). |
-| Arpeggio | `:arp`, `:arpu` with an up arrow, `:arpd` with a down arrow. `:arp2` on the tokens of the two staves is one arpeggio line across both staves. `:arp` marks at one time in two lanes of one staff are one line. |
+| Arpeggio | `:arp`, `:arpu` with an up arrow, `:arpd` with a down arrow. `:arp2` on the tokens of the two staves is one arpeggio line across both staves. `:arp` marks at one time in two lanes of one staff are one line. A roll ends on the beat; a `b` after the mark (`:arpb`, `:arpub`, `:arpdb`, `:arp2b`) starts it on the beat, and one `b` in a line is enough. It prints the same. MusicXML has no roll timing: the export gives the `<arpeggiate>` an `id` that starts with `pno-roll-on-beat`, and the import reads it back. |
 | Note size | `:small` (section 3.4). |
 | Tremolo on one note | `:trem1`, `:trem2`, `:trem3`: the number of strokes. |
 | Marks with one value | A token takes `:v`, `:up` or `:down`, and `:su` or `:sd`, once at most. |
@@ -333,7 +336,7 @@ The `phrase` lane gives the phrases that `pno export --phrase` shapes: `5 phrase
 | Lane | Tokens |
 |---|---|
 | `rh.dyn`, `lh.dyn` | The standard dynamic marks: `pppp` to `ffff`, `mp`, `mf`, `sf`, `sfz`, `sffz`, `sfp`, `fp`, `fz`, `rf`, `rfz`. A mark can have a text before or after it: `p"dolce"`, `"più"f`. A text alone is a dynamic text (below). |
-| `rh.hp`, `lh.hp` | `<` crescendo, `>` diminuendo, `-` while the hairpin continues. |
+| `rh.hp`, `lh.hp` | `<` crescendo, `>` diminuendo, `-` while the hairpin continues. `late` or `early` after the sign (`<late`, `>early`) sets the shape of its sound (section 3.5). |
 | `rh.txt`, `lh.txt` | A text in quotes. `:box` after it draws a frame around the text (`"4":box`); `:mark` makes it a rehearsal mark (`"A":mark`). |
 | `tempo` | Metronome marks and tempo texts (below). |
 | `rh.clef`, `lh.clef` | `treble`, `bass`, `alto`, `tenor`, in the slot where the clef starts. `treble8va`, `treble8vb`, `bass8va` and `bass8vb` are the clefs with a small 8 above or below; the pitches stay the pitches that sound. With no token, `rh` starts with `treble` and `lh` with `bass`. A clef applies until the next clef token of that staff. |
@@ -449,8 +452,8 @@ Each symbol has one meaning in its position, so the parser needs no context from
 | `/` | In a grace group: the slash. In `time=`: the fraction. After an ornament name: the sign below it. |
 | `[`, `]` | A tuplet group (`3[`) or a tremolo group (`t3[`). A letter between the number and `[` is `u` (bracket up), `d` (bracket down) or `h` (no number). |
 | `\` | In a text: the next character is a quote sign (`\"`) or a line break (`\n`). |
-| `<`, `>` | Hairpins. |
-| `P`, `C` | Pedal press and change. |
+| `<`, `>` | Hairpins; `<late`, `<early`, `>late`, `>early` set the shape. |
+| `P`, `C`, `H` | Pedal press, change and half pedal. |
 | `*` | A lane line that repeats (`ped*`). |
 | `.` | Separates the staff and the type in a lane name (`rh.dyn`), and the parts of an attribute name (`vel.p`). A dotted value in a metronome mark (`q.=44`). The decimal point of an offset. |
 
@@ -552,7 +555,7 @@ The list of marks and tokens in section 3 is closed. For each other element the 
 - more than four voices on a staff;
 - more than two staves;
 - a glissando that does not end on the next chord of its voice as `^gl` places it;
-- half pedal and other pedal types (sostenuto and una corda are possible as text);
+- other pedal types (sostenuto and una corda are possible as text);
 - finger substitution;
 - notehead shapes and parentheses on a notehead;
 - a notehead fill that is not the fill of its note value;

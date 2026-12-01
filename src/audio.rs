@@ -6,26 +6,39 @@ use crate::render::temp_path;
 // Salamander Grand Piano plays a release sample and a resonance sample for each key,
 // so the 64 voices of sfizz are too few with the pedal down.
 const POLYPHONY: &str = "256";
-// The loudness of an export in LUFS: streaming services play music at -14 to -16 LUFS.
-// At -16 a piano piece keeps its loudness range (Daydream: 13.5 LU -> 13.2; at -14, 12.6).
-const LOUDNESS: f64 = -16.0;
+// The loudness of an export in LUFS: YouTube plays music at -14 LUFS; it turns louder uploads
+// down, but quieter ones not up. A piece with a wide loudness range can stay below it (MAX_LIMIT_DB).
+const LOUDNESS: f64 = -14.0;
 // The limiter holds the samples below -1.5 dBFS, so the true peak stays near -1 dBTP.
 const LIMIT: f64 = 0.841;
 // The limiter takes at most this much from the loudest sample, so a sparse piece with a few
 // loud attacks is not squashed (Daydream needs 5.3 dB).
 const MAX_LIMIT_DB: f64 = 8.0;
+// The limiter's release in ms. ffmpeg's 50 ms pumped on each chord of the fff ending of I Loved
+// You (6.7 dB of limiting); 300 ms holds the level down smoothly (user's ear, 2026-11-30).
+const LIMIT_RELEASE_MS: u32 = 300;
 // ffmpeg gives this loudness for silence.
 const SILENCE_LUFS: f64 = -70.0;
 // The reverb: the Brahmssaal, a chamber music hall of the Detmold University of Music, measured
 // with a dummy head in row 2 (CC BY 4.0; see assets/NOTICE.md). It is mixed in WET below the
 // dry sound, and the tone is a little darker.
 const ROOM_IR: &[u8] = include_bytes!("../assets/brahmssaal.wav");
+// The line `// credit: ...` of an SFZ file names its samples, so that the export can print it.
+pub fn sound_credit(sound: &Path) -> Option<String> {
+    let text = String::from_utf8_lossy(&std::fs::read(sound).ok()?).into_owned();
+    text.lines()
+        .find_map(|l| l.trim().strip_prefix("// credit:"))
+        .map(|c| c.trim().to_string())
+}
+
 pub const REVERB_CREDIT: &str = "Detmold Brahmssaal, Open Database of Spatial Room Impulse Responses at Detmold University of Music (CC BY 4.0)";
-const WET: f64 = 0.26;
-const TONE: &str = "treble=g=-4:f=3000";
+// The reverb is 11 LU below the dry sound (measured on Accurate-Salamander); 0.26, 6 LU below,
+// was too heavy for that piano.
+const WET: f64 = 0.15;
+const TONE: &str = "treble=g=-2:f=3000";
 const FFMPEG_HINT: &str = "Install ffmpeg and put it on the PATH, or set PNO_FFMPEG to its path";
 // After the gain, the end is cut where no sample is above this level (-72 dBFS), plus a margin.
-const SILENT: i16 = 8;
+const SILENT: f64 = 8.0;
 const MARGIN_SECONDS: f64 = 0.05;
 
 fn program(env: &str, name: &str) -> PathBuf {
@@ -95,7 +108,7 @@ pub fn render(midi: &[u8], sound: &Path, reverb: bool, out: &Path) -> Result<(),
             )
         })
         .and_then(|()| level(&wav, ir.as_deref()))
-        .and_then(|()| trim(&wav))
+        .and_then(|gain| trim(&wav, silent_after(gain)))
         .and_then(|()| {
             if is_wav {
                 return Ok(());
@@ -124,7 +137,8 @@ pub fn render(midi: &[u8], sound: &Path, reverb: bool, out: &Path) -> Result<(),
 // The gain brings the piece to LOUDNESS, and a limiter takes the few attacks above LIMIT.
 // A gain to the loudest sample instead left piano pieces at -18 to -21 LUFS.
 // With the reverb, it comes first, so that the loudness counts it.
-fn level(wav: &Path, ir: Option<&Path>) -> Result<(), String> {
+// It returns the gain in dB.
+fn level(wav: &Path, ir: Option<&Path>) -> Result<f64, String> {
     let rate = match ir {
         Some(_) => Some(wav_rate(wav)?),
         None => None,
@@ -158,7 +172,7 @@ fn level(wav: &Path, ir: Option<&Path>) -> Result<(), String> {
         ));
     };
     if loudness <= SILENCE_LUFS {
-        return Ok(());
+        return Ok(0.0);
     }
     let to_limit = 20.0 * LIMIT.log10() - peak;
     let gain = (LOUDNESS - loudness).min(to_limit + MAX_LIMIT_DB);
@@ -169,13 +183,16 @@ fn level(wav: &Path, ir: Option<&Path>) -> Result<(), String> {
         .arg("-filter_complex")
         .arg(graph(
             rate,
-            &format!("volume={gain:.2}dB,alimiter=limit={LIMIT}:level=false:latency=true"),
+            &format!(
+                "volume={gain:.2}dB,alimiter=limit={LIMIT}:level=false:latency=true:release={LIMIT_RELEASE_MS},\
+                 aresample=osf=s16:dither_method=triangular"
+            ),
         ))
         .args(["-map", "[out]", "-c:a", "pcm_s16le"])
         .arg(&leveled);
     let result = run(&mut apply, "ffmpeg", FFMPEG_HINT).and_then(|()| {
         std::fs::copy(&leveled, wav)
-            .map(|_| ())
+            .map(|_| gain)
             .map_err(|e| format!("cannot write {}: {e}", wav.display()))
     });
     let _ = std::fs::remove_file(&leveled);
@@ -231,8 +248,14 @@ fn summary_value(log: &str, label: &str, unit: &str) -> Option<f64> {
     })
 }
 
-// The silence at the end is cut.
-fn trim(wav: &Path) -> Result<(), String> {
+// sfizz rounds its 16-bit output down, so its silence is -1, which the gain raises: a sample
+// within one raised step of silence, and the dither above it, is not sound.
+fn silent_after(gain_db: f64) -> u16 {
+    SILENT.max(10f64.powf(gain_db / 20.0).ceil() + 1.0) as u16
+}
+
+// The silence at the end, where no sample is above `silent`, is cut.
+fn trim(wav: &Path, silent: u16) -> Result<(), String> {
     let cannot = |e: std::io::Error| format!("cannot change {}: {e}", wav.display());
     let mut bytes = std::fs::read(wav).map_err(cannot)?;
     let Some(pcm) = pcm16_data(&bytes) else {
@@ -243,7 +266,7 @@ fn trim(wav: &Path) -> Result<(), String> {
     if data_is_last && pcm.frame > 0 {
         let sound = bytes[pcm.start..end]
             .chunks_exact(2)
-            .rposition(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs() > SILENT.unsigned_abs());
+            .rposition(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs() > silent);
         let margin = (f64::from(pcm.rate) * MARGIN_SECONDS).floor() as usize * pcm.frame;
         let keep = sound.map_or(0, |i| (i * 2 / pcm.frame + 1) * pcm.frame) + margin;
         let keep = keep.min(end - pcm.start);

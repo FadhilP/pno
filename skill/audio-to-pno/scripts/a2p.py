@@ -89,6 +89,10 @@ DRUM_PARTS = dict(kick=({35, 36}, 0.55), snare=({37, 38, 39, 40}, 0.45), hh=({42
 CHORD_MODEL = BEAT_MODEL.parent / 'btc_model_large_voca.pt'
 CHORD_SR, CHORD_HOP, CHORD_BINS, CHORD_WINDOW = 22050, 2048, 144, 108
 SHEET_CHORD_HZ = 25     # frame rate of chords_ss.npy (SheetSage2-Refined chord-detail-c3 head)
+CF_MODELS = tuple(BEAT_MODEL.parent / f'chordformer-s{i}.sdict' for i in range(5))
+CF_HOP, CF_HZ, CF_SHIFTS = 512, CHORD_SR / 512, (-1, 0, 1)
+# ChordFormer 73-class triad order (0=N, then maj/min/sus4/sus2/dim/aug x 12 roots) -> a2p triad order (root x m/''/dim/aug/sus2/sus4, then '-')
+CF_ORDER = [13 + r if k == 0 else 1 + r if k == 1 else 49 + r if k == 2 else 61 + r if k == 3 else 37 + r if k == 4 else 25 + r for r in range(12) for k in range(6)] + [0]
 # BTC reads each frame in windows that start at these frames, and the recording as it is and a semitone up and down (CQT bins):
 # on 52 RWC songs majmin .834 -> .847 (windows alone +.005, semitones alone +.009), on 24 others .859 -> .865; 12 passes of BTC
 CHORD_OFFSETS, CHORD_SHIFTS = (0, 27, 54, 81), (0, 2, -2)
@@ -969,7 +973,79 @@ def run_chords(work):
         total += weight[:, None] * np.mean([chord_logits(saved['model'], x, front, bins) for bins in CHORD_SHIFTS], 0)
         weights += weight
     p = torch.softmax(torch.from_numpy(total / weights[:, None]), -1)
-    np.save(work / 'chords.npy', p.numpy().astype(np.float16))
+    replace_with(work / 'chords.npy', lambda part: np.save(part, p.numpy().astype(np.float16)))
+    run_chordformer(work)
+
+
+def cf_logits(w, x):
+    """ChordFormer (Akram et al. 2026) 4-layer 16-head Conformer triad logits from its state dict; x is [1, T, 252]."""
+    import torch.nn.functional as F
+    h = F.pad(x, (0, 4))
+    ln = lambda t, k: F.layer_norm(t, (256,), w[k + '.weight'], w[k + '.bias'])
+    ffn = lambda t, k: F.linear(F.silu(F.linear(ln(t, k + '.0'), w[k + '.1.weight'], w[k + '.1.bias'])), w[k + '.4.weight'], w[k + '.4.bias'])
+    for i in range(4):
+        p = f'chordfor.conformer_layers.{i}.'
+        h = h + 0.5 * ffn(h, p + 'ffn1.sequential')
+        c = ln(h, p + 'conv_module.layer_norm').transpose(1, 2)
+        c = F.glu(F.conv1d(c, w[p + 'conv_module.sequential.0.weight'], w[p + 'conv_module.sequential.0.bias']), dim=1)
+        c = F.conv1d(c, w[p + 'conv_module.sequential.2.weight'], w[p + 'conv_module.sequential.2.bias'], padding=15, groups=256)
+        c = F.silu(F.group_norm(c, 1, w[p + 'conv_module.sequential.3.weight'], w[p + 'conv_module.sequential.3.bias']))
+        h = h + F.conv1d(c, w[p + 'conv_module.sequential.5.weight'], w[p + 'conv_module.sequential.5.bias']).transpose(1, 2)
+        qkv = F.linear(ln(h, p + 'self_attn_layer_norm'), w[p + 'self_attn.in_proj_weight'], w[p + 'self_attn.in_proj_bias']).view(h.shape[0], h.shape[1], 3, 16, 16)
+        q, k, v = (qkv[:, :, j].transpose(1, 2) for j in range(3))
+        a = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(h.shape)
+        h = h + F.linear(a, w[p + 'self_attn.out_proj.weight'], w[p + 'self_attn.out_proj.bias'])
+        h = ln(h + 0.5 * ffn(h, p + 'ffn2.sequential'), p + 'final_layer_norm')
+    return F.linear(h, w['chordfor.output_layer.weight'], w['chordfor.output_layer.bias'])[:, :, :73]
+
+
+def run_chordformer(work):
+    """chords_cf.npy: 5-fold ChordFormer triad probabilities on src.wav (43.07 Hz) averaged over CF_SHIFTS semitones."""
+    if not (work / 'src.wav').exists() or not all(p.exists() for p in CF_MODELS):
+        return
+    import librosa, soundfile as sf, soxr, torch
+    import torch.nn.functional as F
+    y, sr = sf.read(work / 'src.wav', dtype='float32')
+    if y.ndim > 1:
+        y = y.mean(1)
+    if sr != CHORD_SR:
+        y = soxr.resample(y, sr, CHORD_SR, quality='HQ').astype(np.float32)
+    cqt = librosa.amplitude_to_db(
+        np.abs(librosa.core.hybrid_cqt(y, sr=CHORD_SR, bins_per_octave=36, fmin=librosa.note_to_hz('F#0'), n_bins=288, tuning=0.0, hop_length=CF_HOP).T).astype(np.float32),
+        ref=np.max,
+    )
+    dev = torch.device(device())
+    folds = [{k: v.to(dev) for k, v in torch.load(p, map_location='cpu', weights_only=True)['net'].items()} for p in CF_MODELS]
+    n_frames, chunk, hop = len(cqt), 2000, 1500
+    total = np.zeros((n_frames, 73), dtype=np.float64)
+    with torch.no_grad():
+        for shift in CF_SHIFTS:
+            x_np = cqt[:, 18 + 3 * shift:18 + 3 * shift + 252]
+            probs_sum, w_sum = np.zeros((n_frames, 73), dtype=np.float64), np.zeros((n_frames, 1), dtype=np.float64)
+            for w in folds:
+                if n_frames <= 2500:
+                    probs_sum += F.softmax(cf_logits(w, torch.from_numpy(x_np).unsqueeze(0).to(dev))[0], -1).cpu().numpy()
+                    w_sum += 1.0
+                else:
+                    for i0 in range(0, n_frames, hop):
+                        i1 = min(i0 + chunk, n_frames)
+                        p = F.softmax(cf_logits(w, torch.from_numpy(x_np[i0:i1]).unsqueeze(0).to(dev))[0], -1).cpu().numpy()
+                        wt = np.ones((i1 - i0, 1), dtype=np.float64)
+                        if i0 > 0:
+                            ov = min(chunk - hop, i1 - i0)
+                            wt[:ov, 0] = np.linspace(0.05, 1.0, ov)
+                        if i1 < n_frames:
+                            ov = min(chunk - hop, i1 - i0)
+                            wt[-ov:, 0] = np.linspace(1.0, 0.05, ov)
+                        probs_sum[i0:i1] += p * wt
+                        w_sum[i0:i1] += wt
+                        if i1 == n_frames:
+                            break
+            p_a2p = (probs_sum / np.maximum(w_sum, 1e-8))[:, CF_ORDER]
+            if shift:
+                p_a2p[:, :72] = np.roll(p_a2p[:, :72].reshape(n_frames, 12, 6), shift, 1).reshape(n_frames, 72)
+            total += p_a2p
+    replace_with(work / 'chords_cf.npy', lambda part: np.save(part, (total / len(CF_SHIFTS)).astype(np.float16)))
 
 
 def pin_dettato_hub():
@@ -1088,7 +1164,8 @@ def run_sheet(work):
     form = sec_head.sections(frames)
     keys = key_head.keys(frames)['keys']
     write_json(work / 'sheet.json', dict(melody=melody, keys=keys, **{key: form[key] for key in ('beats', 'downbeats', 'bars', 'sections')}), default=float)
-    np.save(work / 'chords_ss.npy', (np.concatenate(detail_out, 0) @ sheet_chord_matrix()).astype(np.float16))
+    chords = (np.concatenate(detail_out, 0) @ sheet_chord_matrix()).astype(np.float16)
+    replace_with(work / 'chords_ss.npy', lambda part: np.save(part, chords))
 
 
 def run_muscriptor(work):
@@ -1173,12 +1250,12 @@ def cmd_prepare(a):
         to_a440(wav, cents)
     write_json(a.work / 'tuning.json', dict(cents=cents, moved=moved))
     # the files of the optional steps too: a step that fails must not leave those of an older src.wav
-    for cache in [*a.work.glob('cqt*.npy'), a.work / 'f0_lead.npy', a.work / 'chords_ss.npy', a.work / 'beats_md.json', *(a.work / f'{output}.json' for output in ('sheet', 'dt', 'drums', 'ms', *(f'dt_{s}' for s in (*DT_STEMS, 'piano', 'bass'))))]:
+    for cache in [*a.work.glob('cqt*.npy'), a.work / 'f0_lead.npy', a.work / 'chords_ss.npy', a.work / 'chords_cf.npy', a.work / 'beats_md.json', *(a.work / f'{output}.json' for output in ('sheet', 'dt', 'drums', 'ms', *(f'dt_{s}' for s in (*DT_STEMS, 'piano', 'bass'))))]:
         cache.unlink(missing_ok=True)
 
     log = a.work / 'prepare.log'
     # steps run side by side; with no thread limit they slow each other and take longer than one after the other
-    threads = str(max(1, os.cpu_count() // 3))
+    threads = str(max(1, (os.cpu_count() or 1) // 3))
     with open(log, 'w') as out:         # the models print progress; it goes to the log
         # steps that run at the same time and write one numba cache can damage it; librosa.pyin in `tune` then crashes
         start = lambda step: subprocess.Popen([sys.executable, __file__, '-w', str(a.work), 'step', step], stdout=out, stderr=out,
@@ -1595,14 +1672,16 @@ def sheet_marks(notes, sung, width):
 
 
 def sheet_lines(melody, grid, width, track, octave):
-    """{bar: [(slot in the bar, pitch)]} of the sheet melody notes of one track (0 sung, 1 played), and all as (slot, pitch)."""
-    notes = [(slot, p) for slot, _, p, _ in on_grid([(n['start'], n['end'], n['pitch'], False, False, 0) for n in melody if n['track'] == track], grid, width)]
-    bars = {}
-    for slot, p in notes:
+    """{bar: [(slot in the bar, pitch)]} of the sheet melody notes of one track (0 sung, 1 played), all as (slot, pitch), and {(bar, slot in the bar): length}."""
+    placed = on_grid([(n['start'], n['end'], n['pitch'], False, False, 0) for n in melody if n['track'] == track], grid, width)
+    notes = [(slot, p) for slot, _, p, _ in placed]
+    bars, lengths = {}, {}
+    for slot, length, p, _ in placed:
         if slot >= 0:
             bar, place = grid.place(slot)
             bars.setdefault(bar, []).append((place, p + 12 * octave))
-    return bars, notes
+            lengths[bar, place] = length
+    return bars, notes, lengths
 
 
 def cmd_tune(a):
@@ -1617,9 +1696,9 @@ def cmd_tune(a):
     again = sung_again(notes, grid)
     key = bar_keys(a.work, grid)
     doubled, played = played_phrases(notes, a.work, grid)
-    covered, extra, played_by_sheet = {}, {}, {}
+    covered, extra, played_by_sheet, sheet_lengths = {}, {}, {}, {}
     if form:
-        covered, sung = sheet_lines(form['melody'], grid, width, 0, a.octave)
+        covered, sung, sheet_lengths = sheet_lines(form['melody'], grid, width, 0, a.octave)
         mine = [(slot, p) for slot, _, p, _ in notes]
         for slot, p in sung:
             if slot >= 0 and not has_pitch_class(slot, p, mine, width):
@@ -1631,8 +1710,11 @@ def cmd_tune(a):
     played_by_sheet = {bar: line for bar, line in played_by_sheet.items() if bar not in bars}
     # 79 MIR-ST500 songs: note F .84 with the sheet notes in their bars, .73 with only the s notes there (fewer notes, later onsets)
     lines = {bar: [(slot, p) for slot, _, p, marks in line if '?' not in marks] for bar, line in bars.items()} | covered
+    beat_key = lambda bar, slot: f'{bar}:{round(1 + slot / grid.slots, 3):g}'
+    lengths = {beat_key(bar, slot): length for bar, line in bars.items() if bar not in covered for slot, length, _, marks in line if '?' not in marks}
+    lengths |= {beat_key(bar, slot): length for (bar, slot), length in sheet_lengths.items() if bar in covered}
     raised = set(bar_list(a.bars)) if a.bars else set(lines)
-    melody = {f'{bar}:{round(1 + slot / grid.slots, 3):g}': name(p if bar in raised else p - 12 * a.octave, key(bar)) for bar in sorted(lines) for slot, p in lines[bar]}
+    melody = {beat_key(bar, slot): name(p if bar in raised else p - 12 * a.octave, key(bar)) for bar in sorted(lines) for slot, p in lines[bar]}
     pitches = sorted(n[2] for n in notes)
     count = lambda mark: sum(mark in n[3] for n in notes)
     range_text = f'; sung range {name(pitches[0])}-{name(pitches[-1])}, median {name(pitches[len(pitches) // 2])}' if pitches else ''
@@ -1670,7 +1752,7 @@ def cmd_tune(a):
             print(f'  f0 | {contour(bar, grid, times, tuned, dips, key(bar))}')
         if a.fine:
             print('\n'.join(fine_rows(bar, grid, times, tuned, level, bright, key(bar))))
-    write_json(a.work / 'tune.json', dict(melody=melody), indent=1)
+    write_json(a.work / 'tune.json', dict(melody=melody, lengths={key: lengths[key] for key in melody if key in lengths}), indent=1)
     print(f'draft melody without the doubtful notes' + ('; in bars where the sheet model has sung notes, its notes instead' if form else '') + f': {(a.work / "tune.json").as_posix()} ({len(melody)} notes)')
 
 
@@ -1802,7 +1884,10 @@ def phase_path(phase, per_bar):
 
 def bar_phase(beats, downbeats, first_onset):
     """Beats in a bar, and the index of the beat that starts bar 1 (the bar with the first note)."""
-    index = np.array([int(np.abs(beats - d).argmin()) for d in downbeats])
+    # two downbeats near one beat count once, as in odd_bars; else the median gap can be 0 beats
+    index = np.unique([int(np.abs(beats - d).argmin()) for d in downbeats])
+    if len(index) < 2:
+        sys.exit('the tracked downbeats fall on fewer than two beats: the recording is too short or has no steady beat')
     per_bar = int(np.median(np.diff(index)))
     path = phase_path(index % per_bar, per_bar)
     first_beat = int(np.searchsorted(beats, first_onset + 0.25 * np.median(np.diff(beats)), side='right')) - 1
@@ -1941,6 +2026,7 @@ def tracked_grid(work, fields):
         elif pair in ('level=half', 'level=third'): # the true beat is two or three tracked beats
             count = 2 if value == 'half' else 3
             beats, first = beats[first % count::count], first // count
+            beats = cover(beats, beats[0], on.max())     # taking every second or third beat can end the grid before the last onset
         elif pair == 'level=double':                # the true beat is half a tracked beat
             beats, first = np.sort(np.r_[beats, (beats[:-1] + beats[1:]) / 2]), first * 2
         elif key == 'quarters_per_beat':
@@ -2329,8 +2415,8 @@ def bar_bass(notes, bass, bar, grid):
 
 def chord_frames(work):
     """The chord names of `roll`, and their probability in each frame of chords.npy: each root with each triad
-    (the sevenths and sixths of BTC join their triad), then no chord. When chords_ss.npy (from `step sheet`) is present,
-    takes the normalized geometric mean of BTC and SheetSage2-Refined chord-detail-c3 (+0.010 majmin on RWC dev and MulTTiPop)."""
+    (the sevenths and sixths of BTC join their triad), then no chord. When chords_ss.npy (SheetSage2-Refined) and/or
+    chords_cf.npy (ChordFormer) are present, takes their equal-weight normalized geometric mean with BTC."""
     path = work / 'chords.npy'
     if not path.exists():
         sys.exit(f'{path} is missing: run `step chords`')
@@ -2339,17 +2425,21 @@ def chord_frames(work):
     types = p[:, :12 * len(CHORD_KINDS)].reshape(len(p), 12, -1)
     triads = np.stack([types[:, :, [k == kind for k in CHORD_KINDS]].sum(-1) for kind in kinds], -1).reshape(len(p), -1)
     btc = np.hstack([triads, 1 - triads.sum(1, keepdims=True)])
-    ss_path = work / 'chords_ss.npy'
-    if ss_path.exists():
-        ss = np.load(ss_path).astype(float)
-        if len(ss) and ss.shape[1] == btc.shape[1]:
-            edges = np.arange(len(btc) + 1) * CHORD_HOP / CHORD_SR * SHEET_CHORD_HZ
-            lo = np.clip(np.round(edges[:-1]).astype(int), 0, len(ss) - 1)
-            hi = np.clip(np.maximum(np.round(edges[1:]).astype(int), lo + 1), 1, len(ss))
-            cs = np.vstack([np.zeros((1, ss.shape[1])), np.cumsum(ss, 0)])
-            ss_aligned = (cs[hi] - cs[lo]) / (hi - lo)[:, None]
-            btc = np.sqrt(np.clip(btc, 1e-6, 1.0) * np.clip(ss_aligned, 1e-6, 1.0))
-            btc /= btc.sum(1, keepdims=True)
+    parts = [btc]
+    for name, hz in (('chords_ss.npy', SHEET_CHORD_HZ), ('chords_cf.npy', CF_HZ)):
+        extra = work / name
+        if extra.exists():
+            arr = np.load(extra).astype(float)
+            if len(arr) and arr.shape[1] == btc.shape[1]:
+                edges = np.arange(len(btc) + 1) * CHORD_HOP / CHORD_SR * hz
+                lo = np.clip(np.round(edges[:-1]).astype(int), 0, len(arr) - 1)
+                hi = np.clip(np.maximum(np.round(edges[1:]).astype(int), lo + 1), 1, len(arr))
+                cs = np.vstack([np.zeros((1, arr.shape[1])), np.cumsum(arr, 0)])
+                parts.append((cs[hi] - cs[lo]) / (hi - lo)[:, None])
+    if len(parts) > 1:
+        log_p = sum(np.log(np.clip(a, 1e-6, 1.0)) for a in parts) / len(parts)
+        btc = np.exp(log_p - log_p.max(1, keepdims=True))
+        btc /= btc.sum(1, keepdims=True)
     return [NAMES[root] + kind for root in range(12) for kind in kinds] + ['-'], btc
 
 
@@ -2522,7 +2612,7 @@ def cmd_section(a):
         sung = on_grid(octave_errors(sung_notes(*vocal_f0(a.work)), a.work), grid, width)
         form = sheet(a.work)
         if form:
-            _, s_sung = sheet_lines(form['melody'], grid, width, 0, 0)
+            _, s_sung, _ = sheet_lines(form['melody'], grid, width, 0, 0)
             sung = sheet_marks(sung, s_sung, width)
         tune_bars = line_bars(sung, grid, 0)[0]
     stem_text = {} if a.no_stems else {s: roll_notes(argparse.Namespace(work=a.work, view='all', stem=s), grid, key)[5]
@@ -2791,6 +2881,93 @@ def chord_pcs(text):
     return pcs
 
 
+def song_draft(song, grid, tune=None):
+    """`#` lines for each bar with the tune and the chord changes of song.json in slot form, to write the draft under (`cells` leaves them out).
+    A tune note takes the sung length that `tune` saved for the same onset and pitch class (at most to the next tune note); else it lasts until
+    the next note, at most to the end of its bar, with `?` after the length. `= N`: the tune of the bar is the tune of bar N."""
+    def at(key):
+        bar, _, beat = key.partition(':')
+        return int(bar), round((float(beat or 1) - 1) * grid.slots)
+    tune = tune or {}
+    sung = {at(key): (midi(pitch) % 12, tune.get('lengths', {}).get(key)) for key, pitch in tune.get('melody', {}).items()}
+    notes = sorted((at(key), pitch) for key, pitch in song.get('melody', {}).items())
+    global_slots = [grid.first(b) * grid.slots + slot for (b, slot), _ in notes]
+    by_bar = {}
+    for i, ((b, slot), pitch) in enumerate(notes):
+        gap = global_slots[i + 1] - global_slots[i] if i + 1 < len(notes) else None
+        by_bar.setdefault(b, []).append((slot, pitch, gap))
+    chords_by_bar = {}
+    for (b, slot), chord in sorted((at(key), chord.replace(' ', '+')) for key, chord in song.get('chords', {}).items()):
+        chords_by_bar.setdefault(b, []).append(f'{slot}:{chord}')
+    sec_starts = {}
+    for sec_name, spec in song.get('sections', {}).items():
+        for part in str(spec).split(','):
+            bars = bar_list(part)
+            if bars:
+                sec_starts.setdefault(bars[0], []).append(f'{sec_name} ({part.strip()})')
+    lines, first_bar_of = ['# the tune and the chord changes of song.json, facts and not a setting: set the tune of each section as arranging.md says'], {}
+    first_bar = 0 if 0 in by_bar or 0 in chords_by_bar else 1
+    for bar in range(first_bar, grid.last_bar() + 1):
+        for heading in sec_starts.get(bar, ()):
+            lines.append(f'# === {heading} ===')
+        here = by_bar.get(bar, [])
+        ends = [slot for slot, _, _ in here[1:]] + [grid.count(bar) * grid.slots]
+        tokens = []
+        for (slot, pitch, gap), end in zip(here, ends):
+            pitch_class, length = sung.get((bar, slot), (None, None))
+            known = length and pitch_class == midi(pitch) % 12
+            if known:
+                dur = max(1, min(length, gap) if gap is not None else length)
+            else:
+                dur = max(1, end - slot)
+            tokens.append(f'{slot}:{pitch}/{dur}' + ('' if known else '?'))
+        if tokens:
+            line = ' '.join(tokens)
+            same = first_bar_of.setdefault(line, bar)
+            lines.append(f'# {bar} tune {line}' + (f' = {same}' if same != bar else ''))
+        if chords := chords_by_bar.get(bar):
+            lines.append(f'# {bar} chords ' + ' '.join(chords))
+    return lines
+
+
+def tune_changes(song, tune, first):
+    """The melody of song.json against the draft melody of tune.json: (kind, (bar, beat), draft pitch, pitch now, or the new place of a moved
+    note). A move by whole octaves that `octave` recorded is not a change. A note of the draft at the same pitch one beat or less from its place
+    (`first(bar)` is the first beat of the bar) is moved; a draft note at a place in `played` is played."""
+    def place(key):
+        bar, _, beat = key.partition(':')
+        return int(bar), Fraction(beat or 1).limit_denominator(48)
+    draft = {place(key): midi(pitch) for key, pitch in tune.get('melody', {}).items()}
+    now, played = {}, set()
+    for key, pitch in song.get('melody', {}).items():
+        bar, beat = place(key)
+        if song.get('played') and in_ranges(song['played'], bar, float(beat)):
+            played.add((bar, beat))
+        else:
+            now[bar, beat] = midi(pitch) - 12 * octaves_from_sung(song, bar, float(beat))
+    changes, removed = [], []
+    for at in sorted(draft):
+        if at in now:
+            if now[at] != draft[at]:
+                changes.append(('repitched', at, draft[at], now[at]))
+        elif at in played:
+            changes.append(('played', at, draft[at], None))
+        else:
+            removed.append(at)
+    added = [at for at in sorted(now) if at not in draft]
+    beat_of = lambda at: first(at[0]) + at[1] - 1
+    for at in removed:
+        near = [new for new in added if now[new] == draft[at] and abs(beat_of(new) - beat_of(at)) <= 1]
+        if near:
+            new = min(near, key=lambda new: abs(beat_of(new) - beat_of(at)))
+            added.remove(new)
+            changes.append(('moved', at, draft[at], new))
+        else:
+            changes.append(('removed', at, draft[at], None))
+    changes += [('added', at, None, now[at]) for at in added]
+    return sorted(changes, key=lambda change: change[1])
+
+
 def init_song(a):
     if a.song.exists() and not a.force:
         sys.exit(f'{a.song} already exists (pass --force to overwrite)')
@@ -2834,6 +3011,10 @@ def init_song(a):
 def cmd_song(a):
     if a.init:
         init_song(a)
+        return
+    if a.draft:
+        tune_path = a.work / 'tune.json'
+        print('\n'.join(song_draft(read_song(a.song), saved_grid(a.work), read_json(tune_path) if tune_path.exists() else None)))
         return
     grid = saved_grid(a.work)
     song = read_song(a.song)
@@ -2903,6 +3084,17 @@ def cmd_song(a):
         louder = tune_level(src, src_t, on, after, m)[1]
         if louder is not None:
             weak.append(f'{text}<{name(louder, key(bar))}')
+    changed = []
+    draft_path = a.work / 'tune.json'
+    for kind, (bar, beat), was, now in tune_changes(song, read_json(draft_path), grid.first) if draft_path.exists() else []:
+        on = grid.time(grid.first(bar) + float(beat) - 1)
+        sung = pitch[(times >= on + SUNG_FROM_S) & (times < on + SUNG_TO_S)]
+        sung = sung[~np.isnan(sung)]
+        voiced = kind in ('repitched', 'removed', 'played') and len(sung) >= 3 and other_pitch(sung, was) is None
+        to = {'repitched': lambda: name(now, key(bar)), 'moved': lambda: f'{now[0]}:{float(now[1]):g}',
+              'played': lambda: 'played', 'removed': lambda: '-', 'added': lambda: None}[kind]()
+        text = f'+{name(now, key(bar))}' if kind == 'added' else f'{name(was, key(bar))}>{to}'
+        changed.append(f'{bar}:{float(beat):g} {text}' + (' sung' if voiced else ''))
     print(f'{len(tune)} melody notes in bars {bar_ranges(sorted({bar for *_, bar, _ in tune}))}; chords for {len(chord_bars)} of {last} bars')
     findings = {
         'melody entries that are not valid (bar:beat on a sixteenth of a bar of the grid)': bad,
@@ -2915,7 +3107,8 @@ def cmd_song(a):
         'melody notes where the voice sings another pitch (bar:beat pitch<sung pitch; octaves not counted)': unsung,
         'melody notes where the voice does not sing, that no reader of the mix or of a stem has within one slot': unplayed,
         'melody notes in played that no reader of the mix or of a stem has within one slot, in any octave': unheard,
-        'melody notes weak in the recording at their onset (bar:beat pitch<louder pitch near it; the MELODY test of compare)': weak}
+        'melody notes weak in the recording at their onset (bar:beat pitch<louder pitch near it; the MELODY test of compare)': weak,
+        'changes to the draft melody of tune.json, for the report (bar:beat draft>now: - removed, +added, a bar:beat moved, played; sung = the voice sings the pitch class of the draft there)': changed}
     print_findings(a, findings, 'song.txt')
 
 
@@ -2961,6 +3154,8 @@ def cmd_cells(a):
 
     current = 0
     for line in lines:
+        if line.lstrip().startswith('#'):        # the reference lines of `song --draft`
+            continue
         bar_line = BAR_LINE.match(line)
         if bar_line:
             current = int(bar_line[1])
@@ -3251,7 +3446,8 @@ def main():
             (['--bars'], dict(help='also print pitch-class profiles of these bars')))
     command(cmd_song, 'checks of song.json against the recording, or --init to build a draft song.json', (['song'], dict(type=Path)), rows,
             (['--init'], dict(action='store_true', help='create a draft song.json from tune.json, sections.json and the chord model')),
-            (['--force'], dict(action='store_true', help='overwrite an existing song.json with --init')))
+            (['--force'], dict(action='store_true', help='overwrite an existing song.json with --init')),
+            (['--draft'], dict(action='store_true', help='print # lines with the tune and the chords of each bar in slot form, to start draft.txt')))
     command(cmd_levels, 'when each stem plays, the tuning, and the level of each stem in each bar (each 4 s without a grid)',
             (['bars'], dict(nargs='?', help='bars, for example 5-8,12 (default: all)')))
     command(cmd_octave, 'move the melody of song.json in bar ranges by octaves, and record the move from the sung pitch',

@@ -2,7 +2,7 @@
 
 The metrics of audio-to-pno (a2p): the value today, then the history of each change. Aggregates only. The full record (per-song rows, conditions, scripts) is `docs/a2p-results.md`, gitignored and local only, because some test data has a non-commercial license. Update this file when a study ships or rejects a change.
 
-Last update: 2026-11-28.
+Last update: 2026-12-01.
 
 ## Test sets
 
@@ -65,9 +65,11 @@ Brass rests on 5 songs and woodwinds on 3.
 | Metric | Set | Value |
 |---|---|---|
 | Root / majmin, half bars | RWC 24 | .855 / .859 |
-| Root | renders with voice / solo piano | .932 / .946 |
-| Root / majmin / sevenths, draft | RWC dev / sealed | .874 / .874 / .602, .846 / .831 / .550 |
-| Root / majmin, draft | MulTTiPop dev | .720 / .678 |
+| Root | renders with voice / solo piano | .931 / .941 |
+| Root / majmin / sevenths, draft | RWC dev / sealed | .878 / .877 / .604, .858 / .845 / .559 |
+| Root / majmin, draft | MulTTiPop dev | .723 / .680 |
+
+Note: `ChordFormer` trained on `chord_data_1217` (includes RWC-Pop); `MulTTiPop` and renders are the clean chord tests.
 
 ### Bass
 
@@ -157,7 +159,7 @@ A reader missing (dev; true / found / beat pc):
 | `prepare`, 207 s song | 254 s, 6.5 GB RAM at most |
 | step `ms`, 207 s song | 964 s, 11.6 GB GPU memory |
 | step `dt`, dettato on five stems | about 50 s more GPU a song |
-| step `chords`, 12 BTC passes | 0.7 s -> 2.0 s a song (CPU) |
+| step `chords`, 12 BTC passes + 5-fold ChordFormer | 2.0 s CPU (BTC) + ~2.3 s GPU (ChordFormer) a song |
 
 ## History
 
@@ -192,6 +194,7 @@ Shipped changes, oldest first. Before -> after.
 - **2026-11-28, `dt_piano` beside `tk_piano` + `dt_bass` without `ms.json`** (`step dt` also reads SW `piano.wav` and `bass.wav`; `dt_piano.json` joins `tk_piano.json` in `s` with `P` kept strictly from `tk_piano` and `LAG_S['dt_piano'] = .0124`; `save_bass()` uses `dt_bass.json` with `LAG_S['dt_bass'] = .0148`, `bp_bass` octave snap and fill when `ms.json` is absent, keeping `ms.json` unchanged):
   - Piano stem: piano family F train .719 -> .747 (+0.027), dev .765 -> .801 (+0.036), sealed .681 -> .733 (+0.052). Full SW-backing mix view: train F1 .595 -> .597 (+0.003) / found +.0044 / `P` prec .923 -> .924; dev F1 .606 -> .608 (+0.0025, CI +.0008..+.0048) / found .541 -> .545 (+0.0038) / beat pc .882 -> .884 / true .687 -> .687 / `P` prec .826 -> .826. **Sealed 24 (`D:/Temp/a2p_sealed7`, Gate 1 PASS)**: F1 .5904 -> .5948 (+0.0044, CI +.0018..+.0072, PASS), found .4997 -> .5059 (+0.0062, CI +.0030..+.0094, PASS), true .7213 -> .7216 (PASS), beat pc .8576 -> .8613 (+0.0038), `P` prec .8365 -> .8363 (PASS), without `ms.json` F1/found .557/.478 -> .562/.485.
   - Bass stem without `ms.json`: train line F .687 -> .806 (+0.119, CI +.097..+.142), near .782 -> .869, field .934 -> .944; dev line F .720 -> .841 (+0.121, CI +.065..+.185), near .774 -> .860, field .937 -> .947, share .828 -> .841. **Sealed 24 (`D:/Temp/a2p_sealed7`, Gate 2)**: line F .7074 -> .8254 (+0.1180, CI +.0722..+.1637, PASS), near .7623 -> .8432, field .9286 -> .9531 (+0.0246, PASS), share .8008 -> .8185 (+0.0177, PASS), octave .8655 -> .8609, held .9789 -> .9782 (-0.0007, CI -.0137..+.0107, formally tripped -.010 CI guard, kept).
+- **2026-12-01, 3-way chord ensemble (`BTC` + `SheetSage2` + `ChordFormer` 5-fold)** (`step chords` also runs 5-fold `ChordFormer` on `src.wav` over `-1/0/+1` semitone CQT shifts -> `chords_cf.npy` at 43.07 Hz; `chord_frames()` takes equal-weight normalized geometric mean over all present chord files; `ChordFormer` trained on `chord_data_1217` which includes RWC-Pop, so MulTTiPop and renders are the clean tests): MulTTiPop dev 164 (clean) root .7191 -> .7232 (+0.0040, CI +.0012..+.0071), majmin .6743 -> .6801 (+0.0059, CI +.0025..+.0095) (odd 82 +.0047/+.0072, one-shot even 82 +.0033/+.0045 CI +.0001..+.0093); renders ensv 16 .9314 -> .9314 (+0.0000), solo 8 .9461 -> .9414 (-0.0047); RWC train 52 root .8648 -> .8715 / majmin .8680 -> .8758; RWC dev 24 root .8738 -> .8781 / majmin .8722 -> .8770 / sevenths .6016 -> .6043. **Sealed 24 (`D:/Temp/a2p_sealed8`, PASS)**: majmin .8311 -> .8451 (+0.0141, CI +.0042..+.0262, PASS), root .8455 -> .8578 (+0.0123, CI +.0046..+.0217, PASS), sevenths .5498 -> .5591 (+0.0093, CI +.0021..+.0188).
 
 ## Not measured
 
@@ -204,9 +207,9 @@ Shipped changes, oldest first. Before -> after.
 Do not test again without a new reason.
 
 - **Tune:** SOME; RMVPE, FCPE, CREPE (worse than pYIN); ROSVOT on `lead.wav` (MIR-ST500 train 60 mel100 .445 vs .868); `HeadMelody` on `lead.wav` (raw MIR-ST500 test +.015, but vanished in grid-quantized draft +.0001 and hurt RWC dev -.014, MulTTiPop -.020); plain vocal models (+0.5 held out); ornament runs (.688 -> .651 to .690).
-- **Stems:** all SW stems for htdemucs (MulTTiPop root .709 -> .705); Mega 53 fine string and woodwind heads; AudioSep-hive; xlance; UVR wind.
+- **Stems:** all SW stems for htdemucs (MulTTiPop root .709 -> .705); Mega 53 fine string and woodwind heads, `strings` (family F .174 vs gilliaan .554), `bowed_strings` (.448, mix F1 -.0002), `acoustic-guitar` (RWC train 52 F1 CI crosses 0, +.0013 [-.0004..+.0023]), `electric-guitar`, and `keys` (`dt_keys v>=60` passed CHK5 train/dev, but failed Sealed Gate 9 on SW backing: F1 .5948 -> .5958 CI -.0001..+.0019 NOT CONFIRMED, true .7216 -> .7178 CI -.0064..-.0017 FAIL); `becruily/mel-band-roformer-guitar` (pilot F1 -.0001, true -.0203); AudioSep-hive; xlance; UVR wind.
 - **Readers:** YourMT3+ (better only on strings, .261 against .176); MuScriptor on the voice (F .19); MuScriptor instruments chosen from the stem levels (note F .392 against .463 for the fixed short list).
-- **Chords:** Tsumugi-Chords alone (.883 against .887) or as a 3rd voter beside BTC + SheetSage2 (hurt clean MulTTiPop odd majmin at every weight .684 -> .683..677; shares SheetSage2's anime-song training distribution); triads from the notes; sevenths in `roll` (32% false); rerank of unsure chords by bar bass or half-bar bass + beat chroma (half-bar bass gained +.0053 RWC dev and +.0047 MulTTiPop, but still lost -.0126 on rendered ensembles); wider BTC pitch shifts (5/7 semitones: hurt MulTTiPop root -.0031 / CI includes 0); smoothing over bars (under +.003).
+- **Chords:** Tsumugi-Chords alone (.883 against .887) or as a 3rd voter beside BTC + SheetSage2 (hurt clean MulTTiPop odd majmin at every weight .684 -> .683..677; shares SheetSage2's anime-song training distribution); triads from the notes; sevenths in `roll` (32% false); rerank of unsure chords by bar bass or half-bar bass + beat chroma (half-bar bass gained +.0053 RWC dev and +.0047 MulTTiPop, but still lost -.0126 on rendered ensembles); wider BTC pitch shifts (5/7 semitones: hurt MulTTiPop root -.0031 / CI includes 0); smoothing over bars (under +.003); bar-aware beat Viterbi decoding on `BTC+SS` (gained +.0036 RWC train majmin, but dropped MulTTiPop odd -.0009 to -.0100 because MulTTiPop chord truth is beat-level note triads).
 - **Key:** harmonic mode tie-break for major vs relative minor (RWC train +.046, but overfit: MulTTiPop even -.031); 3-way fusion of `HeadKeys` + `deezer/skey` + chord profile (`skey` alone trailed `HeadKeys` by 10-17 pts; 2-of-3 hurt RWC train .820 -> .747 and MulTTiPop odd .899 -> .876; soft blending moved MulTTiPop 0.000).
 - **Accompaniment:** the learned note judge (+.016 found; the gate asked +.02); notes of Transkun on the piano stem alone (dev found +.002, true -.004); dettato on the organ stem (CI includes 0 at all velocity floors), on the guitar stem without a velocity floor (train true -.006) or beside basic-pitch (true -.006 to -.020); loosening Rule R or lowering `dt_guitar` floor to 40/50 on SW backing (all 17 Rule R variants lost F1 or CI crossed 0; `dt_guitar v>=40/50` dropped train true -.006 to -.009); dropping `t,p`-only from rule R (dev F1 +.0006, CI includes 0; hurts SW F1); dropping MuScriptor `flutes`/`soprano_and_alto_sax` (train F1 +.0001, beat pc -.0014); reordering `combined` / median anchor (train F1 +.0002, `P` -.0038); onset less the reader lag (dev found +.0004, CI includes 0); a stem dettato note that must also have basic-pitch (true -.056).
 - **Bass:** dettato as a third voter of the bass line (line F .859, but share .749 and field .944); `short_s=0.25` with B-or-D confirmation (dev line F +.0173, but bar field -.0126); `short_s=0.20` with B-or-D + kept-only fill (RWC dev line F +.0074, but MulTTiPop 149 share -.0035, CI -.0063..-.0010); splitting `held_bass` notes across barlines (train `over_bass` slash accuracy .911 -> .886 from over-sustains); MuScriptor bass onset lag (10-30 ms hurt train F -.0015 to -.0137); RMS-power / p75 `audible_notes` on bass (train F -.001, held -.007).

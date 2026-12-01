@@ -276,6 +276,23 @@ fn a_dynamic_mark_with_no_velocity_gets_the_table_velocity() {
 }
 
 #[test]
+fn a_pedal_depth_between_up_and_down_is_a_half_pedal_and_reported() {
+    let dir = temp_dir("import-pedal-depth");
+    let text =
+        "@ format=1\n\n1 ped* | H | - | C | - |\n1 rh   | C5 | D5 | E5 | F5 |\n1 lh   | R |\n";
+    let f = write(&dir, "t.pno", text);
+    let xml = dir.join("t.musicxml");
+    export(&f, &xml);
+    let deeper = read(&xml).replace("damper-pedal=\"50\"", "damper-pedal=\"30\"");
+    let deeper = write(&dir, "deeper.musicxml", &deeper);
+    let back = dir.join("back.pno");
+    let run = import(&deeper, &back, &[]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(read(&back), text);
+    assert!(run.stdout.contains("pedal depths"), "{}", run.stdout);
+}
+
+#[test]
 fn a_pedal_sign_while_the_pedal_is_down_is_a_change() {
     let dir = temp_dir("import-pedal-sign");
     let text = "@ format=1\n@ pedal-style=sign\n\n1 ped* | P | C | - | _ |\n1 rh   | C5 | D5 | E5 | F5 |\n1 lh   | R |\n";
@@ -428,9 +445,15 @@ fn hairpins_with_one_number_on_two_staves_and_back_to_back_survive_import_and_ex
     assert_eq!(run.code, 0, "{}", run.stderr);
     let again = dir.join("again.musicxml");
     export(&back, &again);
+    // The source has no note velocities; the export gives the notes under a hairpin theirs.
+    let mut no_velocity = read(&again);
+    while let Some(i) = no_velocity.find(" dynamics=\"") {
+        let end = no_velocity[i + 11..].find('"').expect("closing quote") + i + 12;
+        no_velocity.replace_range(i..end, "");
+    }
     let diffs = compare::differences(
         &compare::content(&xml, Detail::NoStemsBeams),
-        &compare::content(&read(&again), Detail::NoStemsBeams),
+        &compare::content(&no_velocity, Detail::NoStemsBeams),
     );
     assert!(diffs.is_empty(), "{}\n{}", diffs.join("\n"), read(&back));
 }
@@ -842,6 +865,36 @@ fn a_tie_over_the_grace_notes_of_its_end_note_is_a_plain_tie() {
     let text = round_trip("import-tie-over-graces", &xml);
     assert!(text.contains("~C5"), "{text}");
     assert!(!text.contains("^t"), "{text}");
+}
+
+#[test]
+fn a_note_with_two_tie_starts_keeps_the_direction_of_the_first() {
+    let m1 = format!(
+        "{}{}{}</measure>",
+        note(
+            "C",
+            1,
+            "quarter",
+            1,
+            "<notations><tied type=\"start\" orientation=\"over\"/><tied type=\"start\" orientation=\"under\"/></notations>"
+        ),
+        note(
+            "C",
+            1,
+            "quarter",
+            1,
+            "<notations><tied type=\"stop\"/></notations>"
+        ),
+        bar_rest(2, 2),
+    );
+    let xml = piano(
+        1,
+        "<time><beats>2</beats><beat-type>4</beat-type></time>",
+        &m1,
+    );
+    let text = round_trip("import-two-tie-starts", &xml);
+    assert!(text.contains("C5^tu"), "{text}");
+    assert!(!text.contains("^td"), "{text}");
 }
 
 #[test]

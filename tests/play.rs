@@ -143,7 +143,8 @@ fn midi_plays_repeats_ties_offsets_articulations_and_the_pedal() {
     assert_eq!(note(48, 3840).off, 7656);
     assert_eq!(m.notes.iter().filter(|n| n.key == 72).count(), 2);
     assert_eq!(note(84, 7680).off, 9576, "bar 3 after the repeat");
-    assert_eq!(m.pedal, vec![(0, 127), (1920, 0), (3840, 127), (5760, 0)]);
+    // A press waits 60 ms: 29 ticks at 60 quarters per minute.
+    assert_eq!(m.pedal, vec![(29, 127), (1920, 0), (3869, 127), (5760, 0)]);
     assert_eq!(m.tempo, vec![(0, 60)]);
     assert_eq!(m.end, 9576, "only audio gets 4 s for the release sound");
 }
@@ -192,6 +193,115 @@ fn midi_plays_ornaments_grace_notes_arpeggios_and_fermatas() {
         "the roll ends on the beat, and the major third takes longer than the minor third"
     );
     assert_eq!(m.tempo, vec![(0, 120), (1440, 60), (1920, 120)]);
+}
+
+#[test]
+fn humanize_brings_out_the_melody_and_the_bass_but_not_a_note_with_a_velocity_of_its_own() {
+    let dir = temp_dir("play-humanize-stated");
+    let bars = |inner: &str, top: &str, bass: &str| {
+        let rh = format!("E4{inner}+G4{top}");
+        format!(
+            "@ format=1\n\n1 rh | {rh} | {rh} | {rh} | {rh} |\n1 lh | C3{bass} | G2{bass} | C3{bass} | G2{bass} |\n"
+        )
+    };
+    let play = |name: &str, text: String| {
+        let score = dir.join(format!("{name}.pno"));
+        std::fs::write(&score, text).expect("score is written");
+        let m = export(
+            &dir,
+            &score,
+            &format!("{name}.mid"),
+            &["--humanize", "--seed", "3"],
+        );
+        let mut v: Vec<(u8, u8)> = m.notes.iter().map(|n| (n.key, n.vel)).collect();
+        v.sort_unstable();
+        v
+    };
+    let free = play("free", bars("", "", ""));
+    let lower_than = |other: &[(u8, u8)]| -> Vec<(u8, i16)> {
+        free.iter()
+            .zip(other)
+            .map(|(f, o)| (f.0, i16::from(f.1) - i16::from(o.1)))
+            .collect()
+    };
+    let lower = lower_than(&play("stated", bars("", "^v+0", ":v+0")));
+    // 6 at mf; a little less where --humanize made the note softer.
+    let boosted = |key: u8| {
+        lower
+            .iter()
+            .filter(|l| l.0 == key)
+            .all(|l| (4..=6).contains(&l.1))
+    };
+    assert!(boosted(43) && boosted(48), "the bass: {lower:?}");
+    assert!(boosted(67), "the melody: {lower:?}");
+    assert!(
+        lower.iter().filter(|l| l.0 == 64).all(|l| l.1 == 0),
+        "an inner note: {lower:?}"
+    );
+    let main = lower_than(&play("main", bars("^m", "", "")));
+    let moved = |key: u8, sign: i16| {
+        main.iter()
+            .filter(|l| l.0 == key)
+            .all(|l| (4..=6).contains(&(sign * l.1)))
+    };
+    assert!(
+        moved(67, 1) && moved(64, -1),
+        "^m takes the melody: {main:?}"
+    );
+}
+
+#[test]
+fn with_humanize_a_louder_note_of_a_chord_sounds_earlier() {
+    let dir = temp_dir("play-humanize-lead");
+    let score = dir.join("lead.pno");
+    let rh = "E4+G4^v+40";
+    // Bars 2 to 4 keep the final ritardando away from bar 1.
+    let mut rest = String::new();
+    for b in 2..=4 {
+        let _ = write!(rest, "\n{b} rh | C5 | - | - | - |\n{b} lh | R |\n");
+    }
+    let text = format!("@ format=1\n\n1 rh | {rh} | {rh} | {rh} | {rh} |\n1 lh | R |\n{rest}");
+    std::fs::write(&score, text).expect("score is written");
+    let m = export(&dir, &score, "lead.mid", &["--humanize", "--seed", "5"]);
+    let on = |key: u8| -> Vec<i64> {
+        let mut v: Vec<i64> = m
+            .notes
+            .iter()
+            .filter(|n| n.key == key)
+            .map(|n| i64::from(n.on))
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    let lead: i64 = on(64).iter().zip(on(67)).map(|(e, g)| e - g).sum::<i64>() / 4;
+    // About 40 ms (ticks) between velocities 68 and 108, less the timing noise of --humanize.
+    assert!((25..=55).contains(&lead), "{lead}");
+}
+
+#[test]
+fn with_humanize_the_timing_drifts_from_one_onset_to_the_next() {
+    let dir = temp_dir("play-humanize-drift");
+    let score = dir.join("drift.pno");
+    let mut bars = String::new();
+    for b in 1..=16 {
+        let _ = write!(bars, "{b} rh | C5 | D5 | E5 | F5 |\n{b} lh | R |\n\n");
+    }
+    std::fs::write(&score, format!("@ format=1\n\n{bars}")).expect("score is written");
+    let m = export(&dir, &score, "drift.mid", &["--humanize", "--seed", "11"]);
+    let mut ons: Vec<f64> = m.notes.iter().map(|n| f64::from(n.on)).collect();
+    ons.sort_by(f64::total_cmp);
+    // The last two bars slow down for the final ritardando.
+    let off: Vec<f64> = ons[..56]
+        .iter()
+        .enumerate()
+        .map(|(k, on)| on - 480.0 * k as f64)
+        .collect();
+    let mean = off.iter().sum::<f64>() / off.len() as f64;
+    let d: Vec<f64> = off.iter().map(|o| o - mean).collect();
+    let lag1 =
+        d.windows(2).map(|w| w[0] * w[1]).sum::<f64>() / d.iter().map(|x| x * x).sum::<f64>();
+    // Uncorrelated noise gives about 0; the drift of --humanize about 0.6.
+    assert!(lag1 > 0.3, "lag-1 correlation {lag1}");
 }
 
 #[test]
@@ -310,6 +420,14 @@ fn export_options_name_the_formats_they_apply_to() {
         "{}",
         run.stderr
     );
+    let run = pno(&["export", path(&score), path(&pdf), "--pedal-level", "0.5"]);
+    assert_eq!(run.code, 2);
+    assert!(
+        run.stderr
+            .contains("--pedal-level applies only to video output"),
+        "{}",
+        run.stderr
+    );
     let wav = dir.join("x.wav");
     let sf2 = write(&dir, "piano.sf2", "");
     let run = pno(&["export", path(&score), path(&wav), "--sound", path(&sf2)]);
@@ -420,8 +538,8 @@ fn sfizz_plays_the_score_with_an_sfz_instrument() {
         })
         .expect("integrated loudness");
     assert!(
-        (loudness + 16.0).abs() <= 1.0,
-        "the export is at -16 LUFS: {loudness}"
+        (loudness + 14.0).abs() <= 1.0,
+        "the export is at -14 LUFS: {loudness}"
     );
     let size =
         |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes")) as usize;
@@ -623,10 +741,10 @@ fn a_grace_note_on_the_first_beat_moves_the_performance_later() {
 1 ped | P | - | - | - |
 ";
     let m = export(&dir, &write(&dir, "l.pno", text), "l.mid", &[]);
-    // 70 ms at 120 quarters per minute is 67 ticks.
+    // 70 ms at 120 quarters per minute is 67 ticks; the press waits 60 ms more (58 ticks).
     let first: Vec<(u32, u8)> = m.notes.iter().take(3).map(|n| (n.on, n.key)).collect();
     assert_eq!(first, vec![(0, 74), (67, 48), (67, 72)]);
-    assert_eq!(m.pedal[0], (67, 127));
+    assert_eq!(m.pedal[0], (125, 127));
 }
 
 #[test]
@@ -800,6 +918,25 @@ fn a_later_tie_does_not_join_notes_across_a_repeat() {
 }
 
 #[test]
+fn a_fermata_holds_from_the_last_onset_under_it() {
+    let dir = temp_dir("play-fermata-end");
+    let text = "@ format=1
+
+1 rh | C5 | D5 | E5 | F5 |
+1 lh | C3:ferm | - | - | - |
+
+2 rh | G5 | - | - | - |
+2 lh | R |
+";
+    let m = export(&dir, &write(&dir, "f.pno", text), "f.mid", &[]);
+    assert_eq!(
+        m.tempo,
+        vec![(0, 120), (1440, 60), (1920, 120)],
+        "rh moves at tempo under the fermata of the bass; its last beat is held"
+    );
+}
+
+#[test]
 fn a_fermata_keeps_the_speed_of_rolls_grace_notes_and_trills() {
     let dir = temp_dir("play-fermata");
     let text = "@ format=1
@@ -892,11 +1029,11 @@ fn the_pedal_goes_down_again_after_a_jump_and_at_a_new_press() {
 3 ped | - | - | - | - |
 ";
     let m = export(&dir, &write(&dir, "p.pno", text), "p.mid", &[]);
-    // 60 ms at 120 quarters per minute is 58 ticks.
+    // 60 ms at 120 quarters per minute is 58 ticks; each press waits for it.
     assert_eq!(
         m.pedal,
         vec![
-            (0, 127),
+            (58, 127),
             (960, 0),
             (1018, 127),
             (5760, 0),
@@ -904,6 +1041,113 @@ fn the_pedal_goes_down_again_after_a_jump_and_at_a_new_press() {
             (9600, 0)
         ]
     );
+}
+
+#[test]
+fn a_half_pedal_goes_half_down_also_after_a_jump() {
+    let dir = temp_dir("play-half-pedal");
+    let text = "@ format=1
+
+1 rh  | C5 | - | - | - |
+1 lh  | R |
+1 ped | H | - | C | - |
+
+2 @   repeat=start
+2 rh  | D5 | - | - | - |
+2 lh  | R |
+2 ped | H | - | - | - |
+
+3 @   repeat=end
+3 rh  | E5 | - | - | - |
+3 lh  | R |
+3 ped | - | - | - | - |
+";
+    // A MIDI file plays a half pedal at 64; sfizz plays it at 50.
+    let m = export(&dir, &write(&dir, "p.pno", text), "p.mid", &[]);
+    assert_eq!(
+        m.pedal,
+        vec![
+            (58, 64),
+            (960, 0),
+            (1018, 127),
+            (1920, 0),
+            (1978, 64),
+            (5760, 0),
+            (5818, 64),
+            (9600, 0)
+        ]
+    );
+}
+
+#[test]
+fn a_roll_ends_on_the_beat_and_with_b_starts_on_it() {
+    let dir = temp_dir("play-roll-start");
+    let text = "@ format=1
+
+1 rh | C4+E4+G4:arpb | - | - | - |
+1 lh | R |
+
+2 rh | C4+E4+G4:arp | - | - | - |
+2 lh | R |
+";
+    let m = export(&dir, &write(&dir, "p.pno", text), "p.mid", &[]);
+    let on_beat = keys_from(&m, 0, 960);
+    let keys: Vec<u8> = on_beat.iter().map(|n| n.1).collect();
+    assert_eq!(keys, vec![60, 64, 67], "{on_beat:?}");
+    assert_eq!(on_beat[0].0, 0, "{on_beat:?}");
+    assert!(
+        on_beat[0].0 < on_beat[1].0 && on_beat[1].0 < on_beat[2].0,
+        "{on_beat:?}"
+    );
+    let before = keys_from(&m, 960, 2880);
+    let keys: Vec<u8> = before.iter().map(|n| n.1).collect();
+    assert_eq!(keys, vec![60, 64, 67], "{before:?}");
+    assert_eq!(before[2].0, 1920, "{before:?}");
+    assert!(
+        before[0].0 < before[1].0 && before[1].0 < 1920,
+        "{before:?}"
+    );
+}
+
+#[test]
+fn a_hairpin_changes_the_velocity_of_notes_with_no_offset() {
+    let dir = temp_dir("play-hairpin");
+    let text = "@ format=1
+
+1 rh.dyn | p | _ | _ | _ |
+1 rh.hp  | < | - | - | - |
+1 rh     | C5 | D5 | E5:v+2 | F5 |
+1 lh     | R |
+
+2 rh.dyn | f | _ | _ | _ |
+2 rh.hp  | > | - | _ | _ |
+2 rh     | G5 | F5 | E5 | D5 |
+2 lh     | R |
+";
+    let m = export(&dir, &write(&dir, "p.pno", text), "p.mid", &[]);
+    let vels: Vec<u8> = m.notes.iter().map(|n| n.vel).collect();
+    // p (48) to f (80); the offset keeps E5 at 48 + 2. The `>` has no mark at its end, so it
+    // goes down by 10, and that level stays.
+    assert_eq!(vels, vec![48, 56, 50, 72, 80, 75, 70, 70]);
+}
+
+#[test]
+fn a_late_hairpin_changes_most_near_its_end_and_an_early_one_at_its_start() {
+    let dir = temp_dir("play-hairpin-shape");
+    let m = export(
+        &dir,
+        std::path::Path::new("tests/fixtures/spec/hairpin_shape.pno"),
+        "p.mid",
+        &[],
+    );
+    let vels: Vec<u8> = m
+        .notes
+        .iter()
+        .filter(|n| n.key >= 60)
+        .map(|n| n.vel)
+        .collect();
+    // p (48) to f (80) along x * x, then f to p along x * (2 - x).
+    assert_eq!(vels, vec![48, 50, 56, 66, 80, 66, 56, 50, 48]);
 }
 
 #[test]

@@ -1,8 +1,8 @@
 use crate::model::{
     AccDisplay, ArpKind, Articulation, Clef, Dyn, DynMark, DynText, Event, GlissLine, Grace,
-    GraceNote, Hairpin, Head, Lane, MarkKind, Metronome, Note, OrnamentKind, Ottava, Pedal,
-    PhraseMark, Pitch, PitchMark, Place, SlurStart, Slurs, Staff, TEMPO_RANGE, Tempo, TempoMark,
-    Text, TextFrame, Tok, TokMark,
+    GraceNote, Hairpin, HairpinShape, Head, Lane, MarkKind, Metronome, Note, OrnamentKind, Ottava,
+    Pedal, PhraseMark, Pitch, PitchMark, Place, RollStart, SlurStart, Slurs, Staff, TEMPO_RANGE,
+    Tempo, TempoMark, Text, TextFrame, Tok, TokMark,
 };
 
 #[derive(Debug)]
@@ -23,7 +23,8 @@ pub fn parse_word(lane: Lane, w: &str) -> Result<Word, String> {
         Lane::Ped | Lane::PedRule => match w {
             "P" => Tok::Pedal(Pedal::Press),
             "C" => Tok::Pedal(Pedal::Change),
-            _ => return Err(format!("`{w}` is not a pedal mark. Use P, C, - or _")),
+            "H" => Tok::Pedal(Pedal::Half),
+            _ => return Err(format!("`{w}` is not a pedal mark. Use P, C, H, - or _")),
         },
         Lane::Tempo => Tok::Tempo(parse_tempo(w)?),
         Lane::Phrase => Tok::Phrase(PhraseMark::parse(w).ok_or_else(|| {
@@ -33,12 +34,17 @@ pub fn parse_word(lane: Lane, w: &str) -> Result<Word, String> {
             MarkKind::Dyn => parse_dyn(w)?,
             MarkKind::Hairpin => {
                 let (body, place) = split_place(w);
-                let hp = match body {
-                    "<" => Hairpin::Cresc,
-                    ">" => Hairpin::Dim,
-                    _ => return Err(format!("`{w}` is not a hairpin mark. Use <, >, - or _")),
+                let bad = || {
+                    format!(
+                        "`{w}` is not a hairpin mark. Use <, >, <late, <early, >late, >early, - or _"
+                    )
                 };
-                Tok::Hairpin(hp, place)
+                let (hp, shape) = match body.split_at_checked(1) {
+                    Some(("<", shape)) => (Hairpin::Cresc, shape),
+                    Some((">", shape)) => (Hairpin::Dim, shape),
+                    _ => return Err(bad()),
+                };
+                Tok::Hairpin(hp, HairpinShape::parse(shape).ok_or_else(bad)?, place)
             }
             MarkKind::Text => {
                 let (body, place) = split_place(w);
@@ -563,6 +569,21 @@ fn acc_sign(s: &str) -> Option<i8> {
     }
 }
 
+fn roll(name: &str) -> Option<TokMark> {
+    let (kind, start) = match name.strip_suffix('b') {
+        Some(kind) => (kind, RollStart::OnBeat),
+        None => (name, RollStart::BeforeBeat),
+    };
+    let kind = match kind {
+        "arp" => ArpKind::Plain,
+        "arpu" => ArpKind::Up,
+        "arpd" => ArpKind::Down,
+        "arp2" => ArpKind::CrossStaff,
+        _ => return None,
+    };
+    Some(TokMark::Arp(kind, start))
+}
+
 fn tok_mark(name: &str) -> Result<TokMark, String> {
     let mark = match name {
         "st" => TokMark::Art(Articulation::Staccato),
@@ -573,10 +594,6 @@ fn tok_mark(name: &str) -> Result<TokMark, String> {
         "marcd" => TokMark::Art(Articulation::MarcatoDown),
         "ferm" => TokMark::Fermata { inverted: false },
         "fermi" => TokMark::Fermata { inverted: true },
-        "arp" => TokMark::Arp(ArpKind::Plain),
-        "arpu" => TokMark::Arp(ArpKind::Up),
-        "arpd" => TokMark::Arp(ArpKind::Down),
-        "arp2" => TokMark::Arp(ArpKind::CrossStaff),
         "small" => TokMark::Small,
         "v0" => TokMark::Mute,
         "trem1" => TokMark::Tremolo(1),
@@ -593,6 +610,9 @@ fn tok_mark(name: &str) -> Result<TokMark, String> {
             TokMark::GraceValue(name.parse().map_err(|_| "bad grace value")?)
         }
         _ => {
+            if let Some(mark) = roll(name) {
+                return Ok(mark);
+            }
             if let Some(v) = name.strip_prefix('v') {
                 let mut c = Cursor { s: v, i: 0 };
                 let n = signed(&mut c, "a velocity offset")?;

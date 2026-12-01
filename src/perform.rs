@@ -1,11 +1,12 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::accidental::key_alter;
 use crate::analysis::{Analysis, DEFAULT_VELOCITY, NoteRef, Part, PedalAction, flatten};
 use crate::frac::Frac;
 use crate::model::{
-    ArpKind, Articulation, Attr, Bar, BarStyle, Event, GroupHead, Jump, Lane, MarkKind, Mode, Note,
-    OrnamentKind, PhraseMark, Pitch, PitchMark, Score, Sign, Staff, TempoMark, Tok, TokMark,
+    ArpKind, Articulation, Attr, Bar, BarStyle, Depth, Event, GroupHead, Jump, Lane, MarkKind,
+    Mode, Note, OrnamentKind, PhraseMark, Pitch, PitchMark, RollStart, Score, Sign, Staff,
+    TempoMark, Tok, TokMark,
 };
 
 pub const TICKS_PER_QUARTER: f64 = 480.0;
@@ -36,12 +37,32 @@ const ROLL_STEP_MS: f64 = 40.0;
 const ROLL_MS_PER_SEMITONE: f64 = 6.0;
 const ROLL_STEP_MAX_MS: f64 = 130.0;
 const PEDAL_CHANGE_MS: f64 = 60.0;
+// The CC 64 value of a half pedal. Accurate-Salamander plays 23 to 63 as half, 64 as full.
+// A MIDI file plays in other players: one that reads CC 64 as on or off plays 64 as a full
+// pedal, not as none, and one with a half pedal plays it about half down.
+fn half_pedal(player: Player) -> u8 {
+    match player {
+        Player::Sfizz => 50,
+        Player::MidiFile => 64,
+    }
+}
 const SHORTEST_MS: f64 = 20.0;
 // The notes of an ornament after its first note are softer by this velocity.
 const ORNAMENT_SOFTER: f64 = 10.0;
-// With --humanize: the top note of `rh` at an onset with other notes comes this much earlier and louder.
-const MELODY_LEAD_MS: f64 = 20.0;
+// With --humanize: the melody note at an onset with other notes comes this much louder: the
+// upper-staff note with `^m`, else the top note of the upper staff.
 const MELODY_VEL: f64 = 6.0;
+// With --humanize: the lowest note that the lower staff starts in each beat comes this much louder.
+const BASS_VEL: f64 = 6.0;
+const TRAVEL_MS: f64 = 159.5;
+// With --humanize: the standard deviations of the drift that both hands share and of the shift of
+// each hand at an onset, and the largest shift, in ms. 8 rows of 1/f noise drift over up to 256
+// onsets; more rows would add slower drift, which a piece hears as one constant shift.
+const DRIFT_MS: f64 = 5.0;
+const HAND_MS: f64 = 3.0;
+const SHIFT_LIMIT_MS: f64 = 18.0;
+const PINK_ROWS: usize = 8;
+const TRAVEL_POWER: f64 = 0.313;
 const LEVEL_FLOOR: f64 = 0.5;
 // The release sound after the last note. sfizz stops at the end of the MIDI file, because
 // with Salamander a signal of one sample value stays, and its wait for silence never ends.
@@ -88,18 +109,19 @@ pub enum Humanize {
     Seed(u64),
 }
 
-// The release sound after the last note: only for audio.
+// Who plays the performance. sfizz renders audio: it gets the release sound after the last
+// note, and the half pedal of Accurate-Salamander.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tail {
-    None,
-    Release,
+pub enum Player {
+    MidiFile,
+    Sfizz,
 }
 
 pub struct Options {
     pub humanize: Humanize,
     pub shaping: Shaping,
     pub bars: Option<std::ops::RangeInclusive<usize>>,
-    pub tail: Tail,
+    pub player: Player,
     pub timing: Timing,
 }
 
@@ -157,8 +179,12 @@ struct Raw {
     release: f64,
     gate: Gate,
     figure: Option<Figure>,
-    arp: Option<(ArpKind, ArpGroup)>,
+    arp: Option<(ArpKind, RollStart, ArpGroup)>,
     downbeat: bool,
+    // The note has a velocity of its own (`:v`, `^v`): --humanize does not bring it out.
+    stated: bool,
+    // `^m`: the main note of its chord.
+    marked_main: bool,
     // The part of the play order with no jump: a `^t` tie does not join notes of two parts.
     segment: usize,
 }
@@ -323,7 +349,7 @@ pub fn perform(a: &Analysis, opts: &Options) -> Result<Performance, String> {
     remove_overlaps(&mut notes);
     let (program, volume, pan) = channel_settings(a.score);
     let later = |t: f64| if t > 0.0 { t + lead } else { t };
-    let pedal: Vec<(f64, u8)> = pedal(a, &order, &tempo)
+    let pedal: Vec<(f64, u8)> = pedal(a, &order, &tempo, opts.player)
         .into_iter()
         .map(|(t, v)| (t + lead, v))
         .collect();
@@ -332,9 +358,9 @@ pub fn perform(a: &Analysis, opts: &Options) -> Result<Performance, String> {
         .map(|n| n.off)
         .chain(pedal.iter().map(|p| p.0))
         .fold(0.0, f64::max);
-    let tail = match opts.tail {
-        Tail::None => 0.0,
-        Tail::Release => tempo.ticks(last, TAIL_MS),
+    let tail = match opts.player {
+        Player::MidiFile => 0.0,
+        Player::Sfizz => tempo.ticks(last, TAIL_MS),
     };
     Ok(Performance {
         notes,
@@ -601,6 +627,27 @@ fn tempo_map(
     TempoMap { points, holds }
 }
 
+// A fermata holds the sound under it at its end: from the last onset of any lane under its note.
+// So the other voices move at tempo until then, as in a final bar where the bass holds and the
+// upper voices end. MuseScore holds the whole note, so Notation timing does too.
+fn fermata_from(
+    a: &Analysis,
+    leaves: &[usize],
+    leaf: &crate::analysis::Leaf,
+    timing: Timing,
+) -> Frac {
+    if timing == Timing::Notation {
+        return leaf.start;
+    }
+    leaves
+        .iter()
+        .map(|&id| &a.leaves[id])
+        .filter(|l| l.event().is_some())
+        .map(|l| l.start)
+        .filter(|&t| leaf.start < t && t < leaf.end())
+        .fold(leaf.start, Frac::max)
+}
+
 fn bar_holds(a: &Analysis, inst: &Instance, leaves: &[usize], timing: Timing) -> Vec<Hold> {
     let bar = &a.score.bars[inst.bar];
     let local = |t: Frac| inst.start + ticks(t - bar.layout.lead);
@@ -614,7 +661,7 @@ fn bar_holds(a: &Analysis, inst: &Instance, leaves: &[usize], timing: Timing) ->
         });
         if held {
             holds.push(Hold {
-                from: local(leaf.start),
+                from: local(fermata_from(a, leaves, leaf, timing)),
                 to: local(leaf.end()),
                 stretch: FERMATA_STRETCH,
             });
@@ -647,14 +694,14 @@ fn bar_holds(a: &Analysis, inst: &Instance, leaves: &[usize], timing: Timing) ->
 }
 
 #[derive(Clone, Copy)]
-enum TempoWord {
+pub enum TempoWord {
     Change(f64),
     Back,
     // "Tempo I": back to the first metronome mark.
     First,
 }
 
-fn tempo_word(text: &str) -> Option<TempoWord> {
+pub fn tempo_word(text: &str) -> Option<TempoWord> {
     let t = text.to_lowercase();
     let words: Vec<&str> = t
         .split(|c: char| !c.is_alphanumeric())
@@ -1374,7 +1421,7 @@ fn bass_on_tonic(a: &Analysis, by_bar: &[Vec<usize>], bar: usize) -> bool {
 }
 
 // The leaves under a slur, except the last one: they play legato.
-fn slurred_leaves(a: &Analysis) -> HashSet<usize> {
+pub fn slurred_leaves(a: &Analysis) -> HashSet<usize> {
     let mut out = HashSet::new();
     for s in &a.slurs {
         let lane = a.leaves[s.start.leaf].lane;
@@ -1388,6 +1435,14 @@ fn slurred_leaves(a: &Analysis) -> HashSet<usize> {
         );
     }
     out
+}
+
+// The part of its written length that a staccato or staccatissimo note sounds; none for a note
+// that does not play short (also a staccato under a slur, which plays portato).
+pub fn short_share(marks: &[TokMark], slurred: bool) -> Option<f64> {
+    let touch = if slurred { Touch::Legato } else { Touch::Plain };
+    let g = gate(marks, touch);
+    matches!(g, Gate::Staccato | Gate::Staccatissimo).then(|| sounding_len(g, 1.0))
 }
 
 fn gate(marks: &[TokMark], touch: Touch) -> Gate {
@@ -1502,8 +1557,9 @@ fn raw_note(
             None
         },
         arp: marks.iter().find_map(|m| match *m {
-            TokMark::Arp(kind) => Some((
+            TokMark::Arp(kind, start) => Some((
                 kind,
+                start,
                 match kind {
                     ArpKind::CrossStaff => ArpGroup::CrossStaff,
                     _ => ArpGroup::Staff(Analysis::home_staff(leaf.lane)),
@@ -1512,6 +1568,8 @@ fn raw_note(
             _ => None,
         }),
         downbeat: slot.downbeat && main,
+        stated: a.has_stated_velocity(r),
+        marked_main: n.has(PitchMark::Main),
         segment: 0,
     })
 }
@@ -1867,8 +1925,33 @@ impl Rng {
     }
 }
 
-// Pianists play the notes of a chord close together, lead with the melody,
-// stress the downbeat a little and connect legato notes.
+// Voss-McCartney 1/f noise: row k takes a new value every 2^k steps, and the sum drifts as a
+// player's timing does (Hennig et al. 2011: listeners prefer it to uncorrelated noise).
+struct Pink {
+    rows: [f64; PINK_ROWS],
+    step: u32,
+}
+
+impl Pink {
+    fn new(rng: &mut Rng, sd: f64) -> Self {
+        let row_sd = sd / (PINK_ROWS as f64).sqrt();
+        Pink {
+            rows: std::array::from_fn(|_| rng.normal(row_sd, f64::INFINITY)),
+            step: 0,
+        }
+    }
+
+    fn next(&mut self, rng: &mut Rng, sd: f64) -> f64 {
+        self.step += 1;
+        if let Some(row) = self.rows.get_mut(self.step.trailing_zeros() as usize) {
+            *row = rng.normal(sd / (PINK_ROWS as f64).sqrt(), f64::INFINITY);
+        }
+        self.rows.iter().sum()
+    }
+}
+
+// Pianists drift ahead of and behind the beat, play the notes of a chord close together, bring
+// out the melody and the bass, stress the downbeat a little and connect legato notes.
 fn humanize_notes(notes: &mut [Timed], tempo: &TempoMap, seed: u64) {
     let mut rng = Rng(seed);
     let mut chords: BTreeMap<(Staff, i64), Vec<usize>> = BTreeMap::new();
@@ -1879,10 +1962,17 @@ fn humanize_notes(notes: &mut [Timed], tempo: &TempoMap, seed: u64) {
             .or_default()
             .push(i);
     }
-    for ids in chords.values() {
+    let times: BTreeSet<i64> = chords.keys().map(|k| k.1).collect();
+    let mut pink = Pink::new(&mut rng, DRIFT_MS);
+    let drift: BTreeMap<i64, f64> = times
+        .into_iter()
+        .map(|t| (t, pink.next(&mut rng, DRIFT_MS)))
+        .collect();
+    for (&(_, time), ids) in &chords {
         let at = notes[ids[0]].raw.on;
         let ms = |v: f64| tempo.ticks(at, v);
-        let shift = ms(rng.normal(6.0, 18.0));
+        let hand = rng.normal(HAND_MS, f64::INFINITY);
+        let shift = ms((drift[&time] + hand).clamp(-SHIFT_LIMIT_MS, SHIFT_LIMIT_MS));
         let loud = rng.normal(2.0, 5.0);
         for &i in ids {
             let n = &mut notes[i];
@@ -1902,23 +1992,67 @@ fn humanize_notes(notes: &mut [Timed], tempo: &TempoMap, seed: u64) {
         onsets.entry(n.raw.on.round() as i64).or_default().push(i);
     }
     for ids in onsets.values().filter(|ids| ids.len() > 1) {
-        let top = ids
+        let upper = ids
             .iter()
             .copied()
-            .filter(|&i| Analysis::home_staff(notes[i].raw.lane) == Staff::Upper)
-            .max_by_key(|&i| notes[i].raw.key);
-        if let Some(i) = top {
-            let at = notes[i].raw.on;
-            notes[i].on -= tempo.ticks(at, MELODY_LEAD_MS);
+            .filter(|&i| Analysis::home_staff(notes[i].raw.lane) == Staff::Upper);
+        let top = upper
+            .clone()
+            .find(|&i| notes[i].raw.marked_main)
+            .or_else(|| upper.max_by_key(|&i| notes[i].raw.key));
+        if let Some(i) = top.filter(|&i| !notes[i].raw.stated) {
             notes[i].vel += MELODY_VEL * at_level(notes[i].vel);
         }
     }
+    // The bass: the lowest note that the lower staff starts in each beat, as in a broken chord.
+    let mut basses: BTreeMap<i64, usize> = BTreeMap::new();
+    for (i, n) in notes.iter().enumerate() {
+        if Analysis::home_staff(n.raw.lane) != Staff::Lower {
+            continue;
+        }
+        let beat = (n.raw.on / TICKS_PER_QUARTER).floor() as i64;
+        let low = basses.entry(beat).or_insert(i);
+        let l = &notes[*low].raw;
+        if n.raw
+            .key
+            .cmp(&l.key)
+            .then(n.raw.on.total_cmp(&l.on))
+            .is_lt()
+        {
+            *low = i;
+        }
+    }
+    for &i in basses.values() {
+        if !notes[i].raw.stated {
+            notes[i].vel += BASS_VEL * at_level(notes[i].vel);
+        }
+    }
+    // A pianist strikes the keys of a chord together, and a faster hammer reaches its string sooner
+    // (Goebl 2001): so a louder note sounds earlier than the softest note of its onset.
+    for ids in onsets.values().filter(|ids| ids.len() > 1) {
+        let slowest = ids
+            .iter()
+            .map(|&i| travel_ms(notes[i].vel))
+            .fold(0.0, f64::max);
+        for &i in ids {
+            let at = notes[i].raw.on;
+            notes[i].on -= tempo.ticks(at, slowest - travel_ms(notes[i].vel));
+        }
+    }
+}
+
+// The time from key to string of a note of this velocity, in ms: an inverse power of the hammer
+// velocity, 2^((vel - 52) / 25) m/s on a Bösendorfer, through the two delays in Goebl and Parncutt
+// (2003): 55 ms between velocities 80 and 38, and 27 ms between 65 and 45. Only differences count.
+fn travel_ms(vel: f64) -> f64 {
+    let hammer = 2f64.powf((vel - 52.0) / 25.0);
+    TRAVEL_MS * hammer.powf(-TRAVEL_POWER)
 }
 
 fn spread_arpeggios(notes: &mut [Timed], tempo: &TempoMap) {
     let mut groups: BTreeMap<(i64, usize), Vec<usize>> = BTreeMap::new();
     for (i, n) in notes.iter().enumerate() {
-        let Some((_, g)) = n.raw.arp else { continue };
+        let Some((_, _, g)) = n.raw.arp else { continue };
         let id = match g {
             ArpGroup::Staff(Staff::Upper) => 0,
             ArpGroup::Staff(Staff::Lower) => 1,
@@ -1933,19 +2067,35 @@ fn spread_arpeggios(notes: &mut [Timed], tempo: &TempoMap) {
         ids.sort_by_key(|&i| notes[i].raw.key);
         let down = ids
             .iter()
-            .any(|&i| matches!(notes[i].raw.arp, Some((ArpKind::Down, _))));
+            .any(|&i| matches!(notes[i].raw.arp, Some((ArpKind::Down, _, _))));
         if down {
             ids.reverse();
         }
-        // The roll ends on the beat.
+        let on_beat = ids
+            .iter()
+            .any(|&i| matches!(notes[i].raw.arp, Some((_, RollStart::OnBeat, _))));
         let at = notes[ids[0]].raw.on;
-        let mut lead = 0.0;
-        for k in (0..ids.len().saturating_sub(1)).rev() {
-            let interval = notes[ids[k + 1]].raw.key.abs_diff(notes[ids[k]].raw.key);
-            let step =
-                (ROLL_STEP_MS + ROLL_MS_PER_SEMITONE * f64::from(interval)).min(ROLL_STEP_MAX_MS);
-            lead += tempo.ticks(at, step);
-            notes[ids[k]].on -= lead;
+        let steps: Vec<f64> = ids
+            .windows(2)
+            .map(|pair| {
+                let interval = notes[pair[1]].raw.key.abs_diff(notes[pair[0]].raw.key);
+                let step = (ROLL_STEP_MS + ROLL_MS_PER_SEMITONE * f64::from(interval))
+                    .min(ROLL_STEP_MAX_MS);
+                tempo.ticks(at, step)
+            })
+            .collect();
+        if on_beat {
+            let mut lag = 0.0;
+            for (&i, step) in ids[1..].iter().zip(&steps) {
+                lag += step;
+                notes[i].on += lag;
+            }
+        } else {
+            let mut lead = 0.0;
+            for (&i, step) in ids.iter().zip(&steps).rev() {
+                lead += step;
+                notes[i].on -= lead;
+            }
         }
     }
 }
@@ -1975,60 +2125,72 @@ fn remove_overlaps(notes: &mut Vec<Played>) {
     *notes = out;
 }
 
-// Whether the pedal is down at the start of each bar, in the order of the score.
-fn held_into(a: &Analysis) -> Vec<bool> {
+// How far the pedal is down at the start of each bar, in the order of the score.
+fn held_into(a: &Analysis) -> Vec<Option<Depth>> {
     let mut out = Vec::with_capacity(a.score.bars.len());
-    let mut down = false;
+    let mut down = None;
     for b in 0..a.score.bars.len() {
         out.push(down);
         let mut events: Vec<_> = a.pedals.iter().filter(|p| p.bar == b).collect();
         events.sort_by_key(|p| p.at);
         if let Some(last) = events.last() {
-            down = last.action != PedalAction::Stop;
+            down = last.action.depth();
         }
     }
     out
 }
 
-fn pedal(a: &Analysis, order: &[Instance], tempo: &TempoMap) -> Vec<(f64, u8)> {
+fn pedal_value(depth: Depth, player: Player) -> u8 {
+    match depth {
+        Depth::Full => 127,
+        Depth::Half => half_pedal(player),
+    }
+}
+
+fn pedal(a: &Analysis, order: &[Instance], tempo: &TempoMap, player: Player) -> Vec<(f64, u8)> {
     let mut out = Vec::new();
-    let mut down = false;
+    let mut down: Option<Depth> = None;
     let held = held_into(a);
     for (k, inst) in order.iter().enumerate() {
         let lead = a.score.bars[inst.bar].layout.lead;
         // After a jump, or at the start of a bar range, a held pedal goes down again.
         let enters = k == 0 || order[k - 1].bar + 1 != inst.bar;
-        if enters && held[inst.bar] && !down {
+        let marked_at_start = a
+            .pedals
+            .iter()
+            .any(|p| p.bar == inst.bar && p.at == lead && p.action != PedalAction::Stop);
+        if let (true, false, None, Some(depth)) = (enters, marked_at_start, down, held[inst.bar]) {
             let gap = if k == 0 {
                 0.0
             } else {
                 tempo.ticks(inst.start, PEDAL_CHANGE_MS)
             };
-            out.push((inst.start + gap, 127));
-            down = true;
+            out.push((inst.start + gap, pedal_value(depth, player)));
+            down = Some(depth);
         }
         for p in a.pedals.iter().filter(|p| p.bar == inst.bar) {
             let t = inst.start + ticks(p.at - lead);
+            // A press waits, so that the dampers fall after a lift and the keys that end on its beat
+            // are up: a press on the beat caught them, and they rang on through the next pedal.
             let gap = t + tempo.ticks(t, PEDAL_CHANGE_MS);
-            // A press right after a lift waits, so that the dampers fall.
-            let lifted_now = out.last() == Some(&(t, 0));
             match (p.action, down) {
-                (PedalAction::Start, false) if lifted_now => out.push((gap, 127)),
-                (PedalAction::Start, false) => out.push((t, 127)),
-                (PedalAction::Start, true) | (PedalAction::Change, _) => {
-                    out.extend([(t, 0), (gap, 127)]);
+                (PedalAction::Start(d) | PedalAction::Change(d), None) => {
+                    out.push((gap, pedal_value(d, player)));
+                }
+                (PedalAction::Start(d) | PedalAction::Change(d), Some(_)) => {
+                    out.extend([(t, 0), (gap, pedal_value(d, player))]);
                 }
                 (PedalAction::Stop, _) => out.push((t, 0)),
             }
-            down = p.action != PedalAction::Stop;
+            down = p.action.depth();
         }
         let next_is_next_bar = order.get(k + 1).is_some_and(|n| n.bar == inst.bar + 1);
-        if down && !next_is_next_bar {
+        if down.is_some() && !next_is_next_bar {
             out.push((
                 inst.start + ticks(a.score.bars[inst.bar].layout.length()),
                 0,
             ));
-            down = false;
+            down = None;
         }
     }
     out.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));

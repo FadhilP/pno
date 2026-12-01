@@ -1,0 +1,15 @@
+@ format=1
+
+1 rh.dyn | p | _ | _ | _ |
+1 rh.hp  | <late | - | - | - |
+1 rh     | C5 | D5 | E5 | F5 |
+1 lh     | C3 | - | - | - |
+
+2 rh.dyn | f | _ | _ | _ |
+2 rh.hp  | >early:above | - | - | - |
+2 rh     | G5 | F5 | E5 | D5 |
+2 lh     | G2 | - | - | - |
+
+3 rh.dyn | p | _ | _ | _ |
+3 rh     | C5 | - | - | - |
+3 lh     | C3 | - | - | - |
